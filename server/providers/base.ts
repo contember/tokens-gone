@@ -305,6 +305,8 @@ export class ShardedCache<T> {
   private readonly shardOfPath = new Map<string, string>();
   /** Shard keys with changes not yet written. */
   readonly dirty = new Set<string>();
+  /** Shard files that could not be read; never overwritten, they may hold the only copy of deleted logs. */
+  readonly unreadable = new Set<string>();
   /** Single-file cache this one was migrated from; removed after the first full save. */
   legacyPath: string | undefined;
 
@@ -350,8 +352,9 @@ const TMP_SUFFIX = '.tmp';
  * Load every shard under `dir`, memoized per process like `loadCache`.
  * Records of `upgradableVersion` are loaded as `outdated`, so existing logs are
  * parsed again while records of deleted logs survive. Shards of any other
- * version are skipped and an unreadable shard is renamed to `*.corrupt`, so
- * their files get re-parsed without overwriting what was there. When
+ * version are skipped and an unparsable shard is renamed to `*.corrupt`, so
+ * their files get re-parsed without overwriting what was there. A shard that
+ * cannot be read stays untouched and is not saved by this process. When
  * `legacyPath` (the old single-file cache) still exists, its records are
  * migrated first and shards override them: the legacy file is only deleted
  * once every shard has been written.
@@ -393,7 +396,14 @@ async function readShardedCache<T>(
   const shards = await pMap(
     names.filter((name) => name.endsWith('.json')),
     16,
-    async (name) => readShard<T>(join(dir, name), version, upgradableVersion),
+    async (name) => {
+      try {
+        return await readShard<T>(join(dir, name), version, upgradableVersion);
+      } catch (err) {
+        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) cache.unreadable.add(name);
+        return undefined;
+      }
+    },
   );
   for (const shard of shards) {
     if (!shard) continue;
@@ -439,9 +449,10 @@ async function readShard<T>(
   version: number,
   upgradableVersion: number,
 ): Promise<ShardFile<T> | undefined> {
+  const raw = await readFile(path, 'utf-8');
   let data: ShardFile<T>;
   try {
-    data = JSON.parse(await readFile(path, 'utf-8')) as ShardFile<T>;
+    data = JSON.parse(raw) as ShardFile<T>;
   } catch {
     await rename(path, `${path}.corrupt`).catch(() => undefined);
     return undefined;
@@ -528,7 +539,13 @@ export function saveShardedCache<T>(dir: string, version: number, cache: Sharded
         return;
       }
       for (const key of keys) {
-        const path = join(dir, shardFileName(key));
+        const name = shardFileName(key);
+        if (cache.unreadable.has(name)) {
+          cache.dirty.add(key);
+          failed = true;
+          continue;
+        }
+        const path = join(dir, name);
         try {
           const body = cache.serialize(key, version);
           if (body === undefined) {

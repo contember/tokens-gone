@@ -494,18 +494,18 @@ describe('claude cache', () => {
     expect(r.entries.map((e) => [e.h, e.cc1h])).toEqual([['m:req-m', 100]]);
   });
 
-  it.skipIf(process.getuid?.() === 0)('sets an unreadable shard aside instead of overwriting it', async () => {
-    const log = join(dataDir, '-p-alpha', 's.jsonl');
-    await writeFile(log, `${writeLine('m', 100, 100)}\n`);
+  it.skipIf(process.getuid?.() === 0)('leaves an unreadable shard untouched', async () => {
+    await writeFile(join(dataDir, '-p-alpha', 's.jsonl'), `${writeLine('m', 100, 100)}\n`);
     await mkdir(cacheDir, { recursive: true });
     const shard = join(cacheDir, `${createHash('sha1').update('-p-alpha').digest('hex')}.json`);
     await writeFile(shard, 'history');
     await chmod(shard, 0o000);
 
-    await scan({ dataDir, cachePath: cacheDir });
+    const r = await scan({ dataDir, cachePath: cacheDir });
+    expect(r.entries.length).toBe(1);
     await flushCacheWrites();
-    await chmod(`${shard}.corrupt`, 0o600);
-    expect(await readFile(`${shard}.corrupt`, 'utf-8')).toBe('history');
+    await chmod(shard, 0o600);
+    expect(await readFile(shard, 'utf-8')).toBe('history');
   });
 
   it('reads a half-written last line once it is complete', async () => {

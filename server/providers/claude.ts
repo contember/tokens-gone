@@ -446,7 +446,7 @@ function structuralKey(e: Entry): string {
  * split wins over a version 4 record without it, then the foreground session
  * over its background mirror. The remaining tie-breaks make the winner
  * independent of the order files are merged in; a subagent log that copies
- * its parent's request loses to the parent's own copy.
+ * its parent's request otherwise loses to the parent's own copy.
  */
 function beats(candidate: Entry, current: Entry, background: WeakSet<Entry>): boolean {
   if (candidate.o !== current.o) return candidate.o > current.o;
