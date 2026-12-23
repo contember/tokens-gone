@@ -714,8 +714,9 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
         sessionKind: parsed.sessionKind,
       };
       if (previous?.outdated && !state.merge) {
-        // An upgrade replaces every record. Releasing each old one here keeps a
-        // large history from being in memory twice, which exhausts Node's heap.
+        // An upgrade re-parses every existing log. Releasing each old record here
+        // keeps a large history from being in memory twice, which can exhaust
+        // Node's heap.
         cache.set(dirOf(info.path), record);
         changes.push({ kind: 'cold', previous: undefined, record });
         return;
