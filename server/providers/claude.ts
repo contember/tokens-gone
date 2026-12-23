@@ -702,21 +702,26 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
       // Cold or invalidated — parse the whole file and dedup intra-file.
       const parsed = await parseFile(info.path, placeholderName, 0);
       parsedLines += parsed.lines;
-      changes.push({
-        kind: 'cold',
-        previous,
-        record: {
-          path: info.path,
-          size: info.size,
-          mtimeMs: info.mtimeMs,
-          offset: parsed.offset,
-          entries: dedupByHash(parsed.entries),
-          sessionId: parsed.sessionId,
-          firstPrompt: parsed.firstPrompt,
-          cwd: parsed.cwd,
-          sessionKind: parsed.sessionKind,
-        },
-      });
+      const record: ClaudeRecord = {
+        path: info.path,
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+        offset: parsed.offset,
+        entries: dedupByHash(parsed.entries),
+        sessionId: parsed.sessionId,
+        firstPrompt: parsed.firstPrompt,
+        cwd: parsed.cwd,
+        sessionKind: parsed.sessionKind,
+      };
+      if (previous?.outdated && !state.merge) {
+        // An upgrade re-parses every existing log. Releasing each old record here
+        // keeps a large history from being in memory twice, which can exhaust
+        // Node's heap.
+        cache.set(dirOf(info.path), record);
+        changes.push({ kind: 'cold', previous: undefined, record });
+        return;
+      }
+      changes.push({ kind: 'cold', previous, record });
     },
   );
 

@@ -475,6 +475,39 @@ describe('claude cache', () => {
     expect(canonical(reloaded.entries)).toEqual(canonical(r.entries));
   });
 
+  it.skipIf(process.getuid?.() === 0)('finishes an upgrade that failed on an unreadable log', async () => {
+    const good = join(dataDir, '-p-alpha', 'good.jsonl');
+    const locked = join(dataDir, '-p-alpha', 'locked.jsonl');
+    const deleted = join(dataDir, '-p-alpha', 'deleted.jsonl');
+    await writeFile(good, `${writeLine('good', 100, 100)}\n`);
+    await writeFile(locked, `${writeLine('locked', 100, 100)}\n`);
+    const old = (path: string, h: string) => ({
+      path,
+      size: 1,
+      mtimeMs: 1,
+      entries: [{ t: 1, p: '', s: 'sess-A', m: 'claude-opus-5-6', i: 0, o: 0, cc: 100, cr: 0, f: 0, h }],
+      cwd: '/home/user/alpha',
+    });
+    await writeFile(join(root, 'cache.json'), JSON.stringify({
+      version: 4,
+      files: {
+        [good]: old(good, 'good:req-good'),
+        [locked]: old(locked, 'locked:req-locked'),
+        [deleted]: old(deleted, 'gone:1'),
+      },
+    }));
+    await chmod(locked, 0o000);
+    await expect(scan({ dataDir, cachePath: cacheDir, concurrency: 1 })).rejects.toThrow();
+
+    await chmod(locked, 0o600);
+    const r = await scan({ dataDir, cachePath: cacheDir });
+    expect(r.entries.map((e) => [e.h, e.cc1h]).sort()).toEqual([
+      ['gone:1', undefined],
+      ['good:req-good', 100],
+      ['locked:req-locked', 100],
+    ]);
+  });
+
   it('prefers a live copy with the split over a version 4 record of a deleted log', async () => {
     const deleted = join(dataDir, '-p-alpha', 'a-orig.jsonl');
     await writeFile(join(dataDir, '-p-beta', 'b-fork.jsonl'), `${writeLine('m', 100, 100)}\n`);
