@@ -90,7 +90,7 @@ beforeAll(async () => {
         input: 100,
         output: 25,
         cacheRead: 40,
-        cacheWrite: 5,
+        cacheWrite: 12,
         cacheWrite1h: 7,
         cost: {
           input: 0.0003,

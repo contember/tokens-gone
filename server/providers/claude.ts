@@ -4,7 +4,8 @@
  * Reads `~/.claude/projects/**\/*.jsonl`. Each `.jsonl` is a session log
  * with one JSON object per line. Assistant messages carry `usage.{input_tokens,
  * output_tokens, cache_creation_input_tokens, cache_read_input_tokens}` which
- * maps 1:1 onto our `Entry` shape.
+ * maps 1:1 onto our `Entry` shape; `cache_creation.ephemeral_1h_input_tokens`
+ * is the 1-hour part of the cache writes.
  *
  * Deduplication is two layers deep:
  *   1. Intra-file: streaming responses log one line per chunk, each with the
@@ -45,6 +46,7 @@ import {
 import {
   attachmentEntry,
   booleanField,
+  claudeCacheWrite1h,
   claudeTokens,
   countEntries,
   imagesFromUnknown,
@@ -63,7 +65,9 @@ import {
   textFromUnknown,
 } from './transcript.ts';
 
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
+/** Version 4 lacks `cc1h`: its records are re-parsed, those of deleted logs kept as they are. */
+const UPGRADABLE_CACHE_VERSION = 4;
 const MAX_PROMPT_CHARS = 200;
 
 type ClaudeExtra = {
@@ -292,6 +296,7 @@ async function parseFile(
       i: usage.input_tokens ?? 0,
       o: usage.output_tokens ?? 0,
       cc: usage.cache_creation_input_tokens ?? 0,
+      cc1h: claudeCacheWrite1h(usage),
       cr: usage.cache_read_input_tokens ?? 0,
       f: usage.speed === 'fast' ? 1 : 0,
       h: msgId && reqId ? `${msgId}:${reqId}` : undefined,
@@ -422,6 +427,7 @@ function claudeState(
     state = loadShardedCache<ClaudeExtra>(
       cacheDir,
       CACHE_VERSION,
+      UPGRADABLE_CACHE_VERSION,
       legacyCachePath(cacheDir),
       (path) => projectDirForFile(path, projectsDir),
     ).then((cache) => ({ cache }));

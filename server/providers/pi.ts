@@ -4,11 +4,12 @@
  * Both harnesses record a `session` entry followed by `message` entries.
  * Assistant messages carry `usage.{input, output, cacheRead, cacheWrite,
  * cacheWrite1h}` and, when available, authoritative USD cost components.
+ * `cacheWrite1h` (`cttl.ephemeral1h` in Oh My Pi) is a subset of `cacheWrite`.
  *
  * Token mapping into our Entry shape:
  *   i  = usage.input
  *   o  = usage.output
- *   cc = usage.cacheWrite + usage.cacheWrite1h
+ *   cc = usage.cacheWrite
  *   cr = usage.cacheRead
  *
  * These harnesses can route to many model providers, so we preserve logged
@@ -42,6 +43,7 @@ import {
   imagesFromUnknown,
   messageEntries,
   parseTimestampMs,
+  piCacheWrite1h,
   piTokens,
   providerPath,
   readJsonlObjects,
@@ -53,7 +55,7 @@ import {
   textFromUnknown,
 } from './transcript.ts';
 
-const CACHE_VERSION = 1;
+const CACHE_VERSION = 2;
 const MAX_PROMPT_CHARS = 200;
 
 export type PiJsonlProviderConfig = {
@@ -323,7 +325,7 @@ async function parseFile(
     const input = numberOrZero(usage.input);
     const output = numberOrZero(usage.output);
     const cacheRead = numberOrZero(usage.cacheRead);
-    const cacheWrite = numberOrZero(usage.cacheWrite) + numberOrZero(usage.cacheWrite1h);
+    const cacheWrite = numberOrZero(usage.cacheWrite);
 
     const t = parseTimestamp(json.timestamp, msg.timestamp);
     if (t === undefined) continue;
@@ -342,6 +344,7 @@ async function parseFile(
       i: input,
       o: output,
       cc: cacheWrite,
+      cc1h: piCacheWrite1h(usage),
       cr: cacheRead,
       f: 0,
       src: providerId,

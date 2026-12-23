@@ -16,11 +16,13 @@ type ModelPricing = {
   input: number;
   output: number;
   cacheWrite: number;
+  cacheWrite1h?: number;
   cacheRead: number;
   tiered?: {
     input: number;
     output: number;
     cacheWrite: number;
+    cacheWrite1h?: number;
     cacheRead: number;
   };
   fastMultiplier?: number;
@@ -31,6 +33,7 @@ const FABLE_5: ModelPricing = {
   input: 10 / M,
   output: 50 / M,
   cacheWrite: 12.5 / M,
+  cacheWrite1h: 20 / M,
   cacheRead: 1 / M,
 };
 
@@ -38,13 +41,24 @@ const FABLE_51: ModelPricing = {
   input: 10 / M,
   output: 50 / M,
   cacheWrite: 12.5 / M,
+  cacheWrite1h: 20 / M,
   cacheRead: 0.25 / M,
+};
+
+const FABLE_52: ModelPricing = {
+  input: 8 / M,
+  output: 40 / M,
+  cacheWrite: 10 / M,
+  cacheWrite1h: 16 / M,
+  cacheRead: 0.2 / M,
+  fastMultiplier: 2,
 };
 
 const OPUS_45: ModelPricing = {
   input: 5 / M,
   output: 25 / M,
   cacheWrite: 6.25 / M,
+  cacheWrite1h: 10 / M,
   cacheRead: 0.5 / M,
   fastMultiplier: 6,
 };
@@ -53,6 +67,7 @@ const OPUS_48: ModelPricing = {
   input: 5 / M,
   output: 25 / M,
   cacheWrite: 6.25 / M,
+  cacheWrite1h: 10 / M,
   cacheRead: 0.5 / M,
   fastMultiplier: 2,
 };
@@ -61,6 +76,7 @@ const OPUS_55: ModelPricing = {
   input: 4 / M,
   output: 20 / M,
   cacheWrite: 5 / M,
+  cacheWrite1h: 8 / M,
   cacheRead: 0.2 / M,
   fastMultiplier: 2,
 };
@@ -69,6 +85,7 @@ const OPUS_LEGACY: ModelPricing = {
   input: 15 / M,
   output: 75 / M,
   cacheWrite: 18.75 / M,
+  cacheWrite1h: 30 / M,
   cacheRead: 1.5 / M,
 };
 
@@ -76,11 +93,13 @@ const SONNET_TIERED: ModelPricing = {
   input: 3 / M,
   output: 15 / M,
   cacheWrite: 3.75 / M,
+  cacheWrite1h: 6 / M,
   cacheRead: 0.3 / M,
   tiered: {
     input: 6 / M,
     output: 22.5 / M,
     cacheWrite: 7.5 / M,
+    cacheWrite1h: 12 / M,
     cacheRead: 0.6 / M,
   },
 };
@@ -89,6 +108,7 @@ const SONNET_FLAT: ModelPricing = {
   input: 3 / M,
   output: 15 / M,
   cacheWrite: 3.75 / M,
+  cacheWrite1h: 6 / M,
   cacheRead: 0.3 / M,
 };
 
@@ -96,14 +116,42 @@ const SONNET_5: ModelPricing = {
   input: 2 / M,
   output: 10 / M,
   cacheWrite: 2.5 / M,
+  cacheWrite1h: 4 / M,
   cacheRead: 0.2 / M,
+};
+
+const SONNET_55: ModelPricing = {
+  input: 2 / M,
+  output: 10 / M,
+  cacheWrite: 2.5 / M,
+  cacheWrite1h: 4 / M,
+  cacheRead: 0.1 / M,
 };
 
 const HAIKU: ModelPricing = {
   input: 1 / M,
   output: 5 / M,
   cacheWrite: 1.25 / M,
+  cacheWrite1h: 2 / M,
   cacheRead: 0.1 / M,
+};
+
+const HAIKU_55: ModelPricing = {
+  input: 0.1 / M,
+  output: 0.5 / M,
+  cacheWrite: 0.125 / M,
+  cacheWrite1h: 0.2 / M,
+  cacheRead: 0.01 / M,
+  longContext: {
+    threshold: 100_000,
+    rates: {
+      input: 0.5 / M,
+      output: 2.5 / M,
+      cacheWrite: 0.625 / M,
+      cacheWrite1h: 1 / M,
+      cacheRead: 0.05 / M,
+    },
+  },
 };
 
 // OpenAI GPT-5 family — see server/pricing.ts for rationale on per-model
@@ -351,6 +399,7 @@ function getOpenAIPricing(m: string): ModelPricing | null {
 // Module-level regex cache: previously these were rebuilt on every call,
 // which dominated profile time once a dataset hit 100k+ entries.
 const RE_FABLE = /(?:fable|mythos)-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)/;
+const RE_HAIKU = /haiku-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)/;
 const RE_SONNET = /sonnet-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)/;
 const RE_OPUS = /opus-(\d{1,2})(?:[-.](\d{1,2}))?(?!\d)/;
 
@@ -378,12 +427,15 @@ export function getPricing(model: string): ModelPricing | null {
   const m = model.toLowerCase();
   let result: ModelPricing | null;
   if (m.includes('fable') || m.includes('mythos')) {
-    result = isAtLeast(modelVersion(m, RE_FABLE), 5, 1) ? FABLE_51 : FABLE_5;
+    const version = modelVersion(m, RE_FABLE);
+    if (isAtLeast(version, 5, 2)) result = FABLE_52;
+    else result = isAtLeast(version, 5, 1) ? FABLE_51 : FABLE_5;
   } else if (m.includes('haiku')) {
-    result = HAIKU;
+    result = isAtLeast(modelVersion(m, RE_HAIKU), 5, 5) ? HAIKU_55 : HAIKU;
   } else if (m.includes('sonnet')) {
     const version = modelVersion(m, RE_SONNET);
-    if (isAtLeast(version, 5, 0)) result = SONNET_5;
+    if (isAtLeast(version, 5, 5)) result = SONNET_55;
+    else if (isAtLeast(version, 5, 0)) result = SONNET_5;
     else if (isAtLeast(version, 4, 6)) result = SONNET_FLAT;
     else result = SONNET_TIERED;
   } else if (m.includes('opus')) {
@@ -414,6 +466,14 @@ function tieredCost(tokens: number, base: number, tiered: number | undefined): n
   return TIER_THRESHOLD * base + (tokens - TIER_THRESHOLD) * tiered;
 }
 
+/** `cacheWrite1h` is the part of `cacheWrite` written to the 1-hour cache. */
+function cacheWriteCost(p: ModelPricing, cacheWrite: number, cacheWrite1h = 0): number {
+  return (
+    tieredCost(cacheWrite - cacheWrite1h, p.cacheWrite, p.tiered?.cacheWrite) +
+    tieredCost(cacheWrite1h, p.cacheWrite1h ?? p.cacheWrite, p.tiered?.cacheWrite1h ?? p.tiered?.cacheWrite)
+  );
+}
+
 /**
  * Cost of a rolled-up row. The server priced every request before summing
  * them (tiers and the fast multiplier apply per request), so the row's own
@@ -428,6 +488,7 @@ export function costForEntry(e: {
   i: number;
   o: number;
   cc: number;
+  cc1h?: number;
   cr: number;
   f: 0 | 1;
   ci?: number;
@@ -442,7 +503,7 @@ export function costForEntry(e: {
   const cost =
     tieredCost(e.i, p.input, p.tiered?.input) +
     tieredCost(e.o, p.output, p.tiered?.output) +
-    tieredCost(e.cc, p.cacheWrite, p.tiered?.cacheWrite) +
+    cacheWriteCost(p, e.cc, e.cc1h) +
     tieredCost(e.cr, p.cacheRead, p.tiered?.cacheRead);
   return e.f && p.fastMultiplier ? cost * p.fastMultiplier : cost;
 }
@@ -457,6 +518,7 @@ export function costBreakdown(e: {
   i: number;
   o: number;
   cc: number;
+  cc1h?: number;
   cr: number;
   f: 0 | 1;
   ci?: number;
@@ -471,7 +533,7 @@ export function costBreakdown(e: {
   const mult = e.f && p.fastMultiplier ? p.fastMultiplier : 1;
   const input = tieredCost(e.i, p.input, p.tiered?.input) * mult;
   const output = tieredCost(e.o, p.output, p.tiered?.output) * mult;
-  const cwrite = tieredCost(e.cc, p.cacheWrite, p.tiered?.cacheWrite) * mult;
+  const cwrite = cacheWriteCost(p, e.cc, e.cc1h) * mult;
   const cread = tieredCost(e.cr, p.cacheRead, p.tiered?.cacheRead) * mult;
   return { input, output, cwrite, cread, total: input + output + cwrite + cread };
 }

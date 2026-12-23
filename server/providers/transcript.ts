@@ -673,6 +673,12 @@ export function roleTitle(role: TranscriptRole): string {
   return 'Event';
 }
 
+/** 1-hour part of `cache_creation_input_tokens`; undefined when none or when the log predates the split. */
+export function claudeCacheWrite1h(usage: Record<string, unknown>): number | undefined {
+  const split = recordField(usage, 'cache_creation');
+  return (split && numberField(split, 'ephemeral_1h_input_tokens')) || undefined;
+}
+
 export function claudeTokens(message: Record<string, unknown>): TranscriptTokens | undefined {
   const usage = recordField(message, 'usage');
   if (!usage) return undefined;
@@ -680,6 +686,7 @@ export function claudeTokens(message: Record<string, unknown>): TranscriptTokens
     input: numberField(usage, 'input_tokens'),
     output: numberField(usage, 'output_tokens'),
     cacheWrite: numberField(usage, 'cache_creation_input_tokens'),
+    cacheWrite1h: claudeCacheWrite1h(usage),
     cacheRead: numberField(usage, 'cache_read_input_tokens'),
   });
 }
@@ -696,14 +703,20 @@ export function codexTokens(usage: Record<string, unknown> | undefined): Transcr
   });
 }
 
+/** 1-hour part of `usage.cacheWrite`: `cacheWrite1h` in Pi, `cttl.ephemeral1h` in Oh My Pi. */
+export function piCacheWrite1h(usage: Record<string, unknown>): number | undefined {
+  const cttl = recordField(usage, 'cttl');
+  return numberField(usage, 'cacheWrite1h') || (cttl && numberField(cttl, 'ephemeral1h')) || undefined;
+}
+
 export function piTokens(message: Record<string, unknown>): TranscriptTokens | undefined {
   const usage = recordField(message, 'usage');
   if (!usage) return undefined;
-  const cacheWrite = (numberField(usage, 'cacheWrite') ?? 0) + (numberField(usage, 'cacheWrite1h') ?? 0);
   return presentTokens({
     input: numberField(usage, 'input'),
     output: numberField(usage, 'output'),
-    cacheWrite,
+    cacheWrite: numberField(usage, 'cacheWrite'),
+    cacheWrite1h: piCacheWrite1h(usage),
     cacheRead: numberField(usage, 'cacheRead'),
   });
 }

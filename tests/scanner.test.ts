@@ -10,9 +10,11 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { _readClaudeTranscript as readTranscript, _scanClaude as scan } from '../server/providers/claude';
+import { costBreakdownForEntry } from '../server/pricing';
 import type { Entry } from '../server/types';
 import { flushCacheWrites } from '../server/providers/base';
 
@@ -399,6 +401,78 @@ describe('claude cache', () => {
   function canonical(entries: Entry[]): string[] {
     return entries.map((e) => `${e.h ?? '-'}|${e.t}|${e.s}|${e.p}|${e.o}`).sort();
   }
+
+  /** `cc` cache-write tokens, `cc1h` of them in the 1-hour cache; no split when `cc1h` is undefined. */
+  function writeLine(msgId: string, cc: number, cc1h?: number): string {
+    return usageLine(msgId, 1, {
+      message: {
+        id: msgId,
+        model: 'claude-opus-5-6',
+        usage: {
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_creation_input_tokens: cc,
+          cache_read_input_tokens: 0,
+          ...(cc1h === undefined ? {} : {
+            cache_creation: { ephemeral_5m_input_tokens: cc - cc1h, ephemeral_1h_input_tokens: cc1h },
+          }),
+        },
+      },
+    });
+  }
+
+  it('reads the 1-hour cache writes and prices them apart', async () => {
+    await writeFile(
+      join(dataDir, '-p-alpha', 's.jsonl'),
+      `${writeLine('split', 100_000, 60_000)}\n${writeLine('no-split', 100_000)}\n`,
+    );
+    const r = await scan({ dataDir, cachePath: cacheDir });
+    const split = r.entries.find((e) => e.h === 'split:req-split')!;
+    const noSplit = r.entries.find((e) => e.h === 'no-split:req-no-split')!;
+    expect([split.cc, split.cc1h]).toEqual([100_000, 60_000]);
+    expect([noSplit.cc, noSplit.cc1h]).toEqual([100_000, undefined]);
+    expect(costBreakdownForEntry(split).cacheWrite).toBeCloseTo(0.68, 10);
+    expect(costBreakdownForEntry(noSplit).cacheWrite).toBeCloseTo(0.5, 10);
+
+    // The transcript drilldown prices the same line from its own token counts.
+    const transcript = await readTranscript('sess-A', { dataDir, cachePath: cacheDir });
+    const tokens = transcript.streams.flatMap((s) => s.entries).flatMap((e) => (e.tokens ? [e.tokens] : []));
+    expect(tokens.map((t) => t.cacheWrite1h)).toEqual([60_000, undefined]);
+  });
+
+  it('re-parses records of cache version 4 and keeps those of deleted logs', async () => {
+    const live = join(dataDir, '-p-alpha', 'live.jsonl');
+    const deleted = join(dataDir, '-p-alpha', 'deleted.jsonl');
+    await writeFile(live, `${writeLine('live', 100, 100)}\n`);
+    const { size, mtimeMs } = await stat(live);
+    const old = (path: string, id: string, s: string) => ({
+      path,
+      size,
+      mtimeMs,
+      entries: [{ t: 1, p: '', s, m: 'claude-opus-5-6', i: 0, o: 1, cc: 100, cr: 0, f: 0, h: id }],
+      sessionId: s,
+      cwd: '/home/user/alpha',
+    });
+    await mkdir(cacheDir, { recursive: true });
+    const shard = join(cacheDir, `${createHash('sha1').update('-p-alpha').digest('hex')}.json`);
+    await writeFile(shard, JSON.stringify({
+      version: 4,
+      key: '-p-alpha',
+      files: { [live]: old(live, 'live:req-live', 'sess-A'), [deleted]: old(deleted, 'gone:1', 'sess-gone') },
+    }));
+
+    const r = await scan({ dataDir, cachePath: cacheDir });
+    expect(r.entries.filter((e) => e.h === 'live:req-live').map((e) => e.cc1h)).toEqual([100]);
+    expect(r.entries.filter((e) => e.h === 'gone:1').map((e) => [e.cc, e.cc1h])).toEqual([[100, undefined]]);
+
+    // Upgraded on disk, so the next process parses nothing.
+    await flushCacheWrites();
+    const link = join(root, 'claude-cache-link');
+    await symlink(cacheDir, link);
+    const reloaded = await scan({ dataDir, cachePath: link });
+    expect(reloaded.stats.parsedLines).toBe(0);
+    expect(canonical(reloaded.entries)).toEqual(canonical(r.entries));
+  });
 
   it('reads a half-written last line once it is complete', async () => {
     const path = join(dataDir, '-p-alpha', 's.jsonl');

@@ -28,7 +28,7 @@ function costForEntry(e: Entry): number {
   const explicit = explicitCost(e);
   if (explicit !== null) return explicit;
   return costForRequest(
-    { input: e.i, output: e.o, cacheWrite: e.cc, cacheRead: e.cr },
+    { input: e.i, output: e.o, cacheWrite: e.cc, cacheWrite1h: e.cc1h, cacheRead: e.cr },
     e.m,
     e.f === 1,
   );

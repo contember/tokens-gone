@@ -3,18 +3,22 @@
  * (USD per million tokens).
  *
  * Checked against platform.claude.com/docs/en/about-claude/pricing and
- * developers.openai.com/api/docs/pricing on 2026-09-29.
+ * developers.openai.com/api/docs/pricing on 2026-09-29; the Claude rates
+ * again on 2026-12-23.
  *
  * Notable gotchas:
  *  - Fable 5 is 2x the price of Opus ($10/$50 per M). Fable 5.1 keeps
- *    those rates but cuts cache reads from $1 to $0.25 per M. Mythos uses
- *    the same versioned rates.
+ *    those rates but cuts cache reads from $1 to $0.25 per M. Fable 5.2 is
+ *    $8/$40 with $0.20 cache reads. Mythos uses the same versioned rates.
  *  - Opus 4.5+ is THREE TIMES CHEAPER than the original Opus 4/4.1.
  *    Opus 5.5 is cheaper again ($4/$20) with cache reads at 0.05x input.
  *  - Sonnet 4.5 has 1M context with tiered pricing above 200k tokens;
- *    Sonnet 4.6 dropped that tier. Sonnet 5+ is $2/$10.
+ *    Sonnet 4.6 dropped that tier. Sonnet 5+ is $2/$10;
+ *    from 5.5 cache reads drop from $0.20 to $0.10 per M.
+ *  - Haiku 5.5 costs 5x more for the whole request once its prompt exceeds
+ *    100k tokens.
  *  - Opus fast mode (`usage.speed === "fast"`) is 6x on Opus 4.6 and 2x on
- *    Opus 4.8, 5 and 5.5.
+ *    Opus 4.8+ and Fable 5.2.
  *  - OpenAI cached-input rate is 10% of base input, except GPT-6.1 Sol (5%).
  *    GPT-5.6+ cache writes cost 1.25x the uncached input rate; older GPT
  *    models have cacheWrite set equal to cacheRead defensively.
@@ -22,20 +26,24 @@
  *    long-context rate for the whole request.
  *  - GPT-5.6 Sol is on promotional pricing through at least 2026-11-21.
  *  - GPT-5.1 and GPT-5.1-codex price the same as base GPT-5 ($1.25/$10).
- *
- * Cache-write cost (Claude side) is the 5-minute ephemeral cache rate.
+ *  - Claude cache writes cost 1.25x input for the 5-minute cache and 2x for
+ *    the 1-hour one. Logs without the split are priced as 5-minute writes.
  */
 
 export type ModelPricing = {
   input: number;
   output: number;
+  /** 5-minute cache write; also the rate when the log does not tell the lifetimes apart. */
   cacheWrite: number;
+  /** 1-hour cache write. Absent when the provider has a single write price. */
+  cacheWrite1h?: number;
   cacheRead: number;
   /** Per-token rates above 200k tokens in the request — Sonnet 1M context. */
   tiered?: {
     input: number;
     output: number;
     cacheWrite: number;
+    cacheWrite1h?: number;
     cacheRead: number;
   };
   /** Multiplier applied to total cost when speed === "fast". */
@@ -49,6 +57,7 @@ const FABLE_5: ModelPricing = {
   input: 10 / M,
   output: 50 / M,
   cacheWrite: 12.5 / M,
+  cacheWrite1h: 20 / M,
   cacheRead: 1 / M,
 };
 
@@ -56,7 +65,17 @@ const FABLE_51: ModelPricing = {
   input: 10 / M,
   output: 50 / M,
   cacheWrite: 12.5 / M,
+  cacheWrite1h: 20 / M,
   cacheRead: 0.25 / M,
+};
+
+const FABLE_52: ModelPricing = {
+  input: 8 / M,
+  output: 40 / M,
+  cacheWrite: 10 / M,
+  cacheWrite1h: 16 / M,
+  cacheRead: 0.2 / M,
+  fastMultiplier: 2,
 };
 
 const OPUS_45: ModelPricing = {
@@ -64,6 +83,7 @@ const OPUS_45: ModelPricing = {
   input: 5 / M,
   output: 25 / M,
   cacheWrite: 6.25 / M,
+  cacheWrite1h: 10 / M,
   cacheRead: 0.5 / M,
   fastMultiplier: 6,
 };
@@ -73,6 +93,7 @@ const OPUS_48: ModelPricing = {
   input: 5 / M,
   output: 25 / M,
   cacheWrite: 6.25 / M,
+  cacheWrite1h: 10 / M,
   cacheRead: 0.5 / M,
   fastMultiplier: 2,
 };
@@ -81,6 +102,7 @@ const OPUS_55: ModelPricing = {
   input: 4 / M,
   output: 20 / M,
   cacheWrite: 5 / M,
+  cacheWrite1h: 8 / M,
   cacheRead: 0.2 / M,
   fastMultiplier: 2,
 };
@@ -90,6 +112,7 @@ const OPUS_LEGACY: ModelPricing = {
   input: 15 / M,
   output: 75 / M,
   cacheWrite: 18.75 / M,
+  cacheWrite1h: 30 / M,
   cacheRead: 1.5 / M,
 };
 
@@ -98,11 +121,13 @@ const SONNET_TIERED: ModelPricing = {
   input: 3 / M,
   output: 15 / M,
   cacheWrite: 3.75 / M,
+  cacheWrite1h: 6 / M,
   cacheRead: 0.3 / M,
   tiered: {
     input: 6 / M,
     output: 22.5 / M,
     cacheWrite: 7.5 / M,
+    cacheWrite1h: 12 / M,
     cacheRead: 0.6 / M,
   },
 };
@@ -112,22 +137,50 @@ const SONNET_FLAT: ModelPricing = {
   input: 3 / M,
   output: 15 / M,
   cacheWrite: 3.75 / M,
+  cacheWrite1h: 6 / M,
   cacheRead: 0.3 / M,
 };
 
 const SONNET_5: ModelPricing = {
-  // Sonnet 5 and 5.5.
   input: 2 / M,
   output: 10 / M,
   cacheWrite: 2.5 / M,
+  cacheWrite1h: 4 / M,
   cacheRead: 0.2 / M,
+};
+
+const SONNET_55: ModelPricing = {
+  input: 2 / M,
+  output: 10 / M,
+  cacheWrite: 2.5 / M,
+  cacheWrite1h: 4 / M,
+  cacheRead: 0.1 / M,
 };
 
 const HAIKU: ModelPricing = {
   input: 1 / M,
   output: 5 / M,
   cacheWrite: 1.25 / M,
+  cacheWrite1h: 2 / M,
   cacheRead: 0.1 / M,
+};
+
+const HAIKU_55: ModelPricing = {
+  input: 0.1 / M,
+  output: 0.5 / M,
+  cacheWrite: 0.125 / M,
+  cacheWrite1h: 0.2 / M,
+  cacheRead: 0.01 / M,
+  longContext: {
+    threshold: 100_000,
+    rates: {
+      input: 0.5 / M,
+      output: 2.5 / M,
+      cacheWrite: 0.625 / M,
+      cacheWrite1h: 1 / M,
+      cacheRead: 0.05 / M,
+    },
+  },
 };
 
 // --- OpenAI GPT-5 family ---
@@ -434,13 +487,16 @@ function resolvePricing(model: string): ModelPricing | null {
   const m = model.toLowerCase();
 
   if (m.includes('fable') || m.includes('mythos')) {
-    return isAtLeast(modelVersion(m, '(?:fable|mythos)'), 5, 1) ? FABLE_51 : FABLE_5;
+    const version = modelVersion(m, '(?:fable|mythos)');
+    if (isAtLeast(version, 5, 2)) return FABLE_52;
+    return isAtLeast(version, 5, 1) ? FABLE_51 : FABLE_5;
   }
 
-  if (m.includes('haiku')) return HAIKU;
+  if (m.includes('haiku')) return isAtLeast(modelVersion(m, 'haiku'), 5, 5) ? HAIKU_55 : HAIKU;
 
   if (m.includes('sonnet')) {
     const version = modelVersion(m, 'sonnet');
+    if (isAtLeast(version, 5, 5)) return SONNET_55;
     if (isAtLeast(version, 5, 0)) return SONNET_5;
     // Sonnet 4.6 dropped the 1M context tier. Unknown bare "sonnet" → assume
     // tiered (matches the most-recent generation that still has the tier).
@@ -478,10 +534,20 @@ function tieredCost(
   return TIER_THRESHOLD * base + (tokens - TIER_THRESHOLD) * tiered;
 }
 
+/** `cacheWrite1h` is the part of `cacheWrite` written to the 1-hour cache. */
+function cacheWriteCost(p: ModelPricing, cacheWrite: number, cacheWrite1h = 0): number {
+  return (
+    tieredCost(cacheWrite - cacheWrite1h, p.cacheWrite, p.tiered?.cacheWrite) +
+    tieredCost(cacheWrite1h, p.cacheWrite1h ?? p.cacheWrite, p.tiered?.cacheWrite1h ?? p.tiered?.cacheWrite)
+  );
+}
+
 export type TokenCounts = {
   input: number;
   output: number;
   cacheWrite: number;
+  /** Part of `cacheWrite` written to the 1-hour cache. */
+  cacheWrite1h?: number;
   cacheRead: number;
 };
 
@@ -495,7 +561,7 @@ export function costForRequest(
   const cost =
     tieredCost(tokens.input, p.input, p.tiered?.input) +
     tieredCost(tokens.output, p.output, p.tiered?.output) +
-    tieredCost(tokens.cacheWrite, p.cacheWrite, p.tiered?.cacheWrite) +
+    cacheWriteCost(p, tokens.cacheWrite, tokens.cacheWrite1h) +
     tieredCost(tokens.cacheRead, p.cacheRead, p.tiered?.cacheRead);
   return fast && p.fastMultiplier ? cost * p.fastMultiplier : cost;
 }
@@ -518,6 +584,7 @@ export function costBreakdownForEntry(e: {
   i: number;
   o: number;
   cc: number;
+  cc1h?: number;
   cr: number;
   f: 0 | 1;
   ci?: number;
@@ -539,7 +606,7 @@ export function costBreakdownForEntry(e: {
   return {
     input: tieredCost(e.i, p.input, p.tiered?.input) * mult,
     output: tieredCost(e.o, p.output, p.tiered?.output) * mult,
-    cacheWrite: tieredCost(e.cc, p.cacheWrite, p.tiered?.cacheWrite) * mult,
+    cacheWrite: cacheWriteCost(p, e.cc, e.cc1h) * mult,
     cacheRead: tieredCost(e.cr, p.cacheRead, p.tiered?.cacheRead) * mult,
   };
 }
