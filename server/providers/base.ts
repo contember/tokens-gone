@@ -350,7 +350,7 @@ const TMP_SUFFIX = '.tmp';
  * Load every shard under `dir`, memoized per process like `loadCache`.
  * Records of `upgradableVersion` are loaded as `outdated`, so existing logs are
  * parsed again while records of deleted logs survive. Shards of any other
- * version are skipped and an unparsable shard is renamed to `*.corrupt`, so
+ * version are skipped and an unreadable shard is renamed to `*.corrupt`, so
  * their files get re-parsed without overwriting what was there. When
  * `legacyPath` (the old single-file cache) still exists, its records are
  * migrated first and shards override them: the legacy file is only deleted
@@ -439,11 +439,9 @@ async function readShard<T>(
   version: number,
   upgradableVersion: number,
 ): Promise<ShardFile<T> | undefined> {
-  const raw = await readFile(path, 'utf-8').catch(() => null);
-  if (raw == null) return undefined;
   let data: ShardFile<T>;
   try {
-    data = JSON.parse(raw) as ShardFile<T>;
+    data = JSON.parse(await readFile(path, 'utf-8')) as ShardFile<T>;
   } catch {
     await rename(path, `${path}.corrupt`).catch(() => undefined);
     return undefined;

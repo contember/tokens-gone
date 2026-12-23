@@ -536,10 +536,11 @@ function tieredCost(
 
 /** `cacheWrite1h` is the part of `cacheWrite` written to the 1-hour cache. */
 function cacheWriteCost(p: ModelPricing, cacheWrite: number, cacheWrite1h = 0): number {
-  return (
-    tieredCost(cacheWrite - cacheWrite1h, p.cacheWrite, p.tiered?.cacheWrite) +
-    tieredCost(cacheWrite1h, p.cacheWrite1h ?? p.cacheWrite, p.tiered?.cacheWrite1h ?? p.tiered?.cacheWrite)
-  );
+  const short = tieredCost(cacheWrite, p.cacheWrite, p.tiered?.cacheWrite);
+  if (cacheWrite1h <= 0 || cacheWrite <= 0 || p.cacheWrite1h === undefined) return short;
+  // The tier counts all writes of the request, so both lifetimes share it in proportion.
+  const long = tieredCost(cacheWrite, p.cacheWrite1h, p.tiered?.cacheWrite1h);
+  return short + (long - short) * (cacheWrite1h / cacheWrite);
 }
 
 export type TokenCounts = {

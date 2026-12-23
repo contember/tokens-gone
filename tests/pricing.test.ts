@@ -168,6 +168,14 @@ describe('pricing', () => {
     expect(costBreakdownForEntry({ ...entry, f: 1 }).cacheWrite).toBeCloseTo(1.36, 10);
   });
 
+  it('applies the 200k tier once to cache writes of both lifetimes', () => {
+    // 300k writes, a third above the tier: 5-minute $3.75/$7.50, 1-hour $6/$12.
+    const entry = { m: 'claude-sonnet-4-5', i: 0, o: 0, cc: 300_000, cc1h: 100_000, cr: 0, f: 0 } as const;
+    expect(costBreakdownForEntry({ ...entry, cc1h: 0 }).cacheWrite).toBeCloseTo(1.5, 10);
+    expect(costBreakdownForEntry(entry).cacheWrite).toBeCloseTo(1.8, 10);
+    expect(costBreakdown(entry).cwrite).toBeCloseTo(1.8, 10);
+  });
+
   it('prices a whole haiku 5.5 request higher once its prompt exceeds 100k tokens', () => {
     const at = { m: 'claude-haiku-5-5', i: 10_000, o: 1_000, cc: 20_000, cc1h: 20_000, cr: 70_000, f: 0 } as const;
     const over = { ...at, cr: 70_001 };

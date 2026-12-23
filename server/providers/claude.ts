@@ -442,13 +442,15 @@ function structuralKey(e: Entry): string {
 
 /**
  * Same msgId:reqId → the entry with the largest output_tokens wins (the
- * final chunk of a streamed response); on a tie the foreground session wins
+ * final chunk of a streamed response); on a tie a copy with the cache-write
+ * split wins over a version 4 record without it, then the foreground session
  * over its background mirror. The remaining tie-breaks make the winner
  * independent of the order files are merged in; a subagent log that copies
  * its parent's request loses to the parent's own copy.
  */
 function beats(candidate: Entry, current: Entry, background: WeakSet<Entry>): boolean {
   if (candidate.o !== current.o) return candidate.o > current.o;
+  if ((candidate.cc1h === undefined) !== (current.cc1h === undefined)) return candidate.cc1h !== undefined;
   const candidateBackground = background.has(candidate);
   if (candidateBackground !== background.has(current)) return !candidateBackground;
   if (candidate.t !== current.t) return candidate.t < current.t;

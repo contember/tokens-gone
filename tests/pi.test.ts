@@ -154,6 +154,7 @@ describe('pi scanner', () => {
     expect(e.o).toBe(25);
     expect(e.cr).toBe(40);
     expect(e.cc).toBe(12);
+    expect(e.cc1h).toBe(7);
     expect(e.ci).toBe(0.0003);
     expect(e.co).toBe(0.0004);
     expect(e.crc).toBe(0.00001);

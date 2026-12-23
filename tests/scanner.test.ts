@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
 import {
   appendFile,
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -472,6 +473,39 @@ describe('claude cache', () => {
     const reloaded = await scan({ dataDir, cachePath: link });
     expect(reloaded.stats.parsedLines).toBe(0);
     expect(canonical(reloaded.entries)).toEqual(canonical(r.entries));
+  });
+
+  it('prefers a live copy with the split over a version 4 record of a deleted log', async () => {
+    const deleted = join(dataDir, '-p-alpha', 'a-orig.jsonl');
+    await writeFile(join(dataDir, '-p-beta', 'b-fork.jsonl'), `${writeLine('m', 100, 100)}\n`);
+    await writeFile(join(root, 'cache.json'), JSON.stringify({
+      version: 4,
+      files: {
+        [deleted]: {
+          path: deleted,
+          size: 1,
+          mtimeMs: 1,
+          entries: [{ t: 1, p: '', s: 'a-orig', m: 'claude-opus-5-6', i: 0, o: 0, cc: 100, cr: 0, f: 0, h: 'm:req-m' }],
+          sessionId: 'a-orig',
+        },
+      },
+    }));
+    const r = await scan({ dataDir, cachePath: cacheDir });
+    expect(r.entries.map((e) => [e.h, e.cc1h])).toEqual([['m:req-m', 100]]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('sets an unreadable shard aside instead of overwriting it', async () => {
+    const log = join(dataDir, '-p-alpha', 's.jsonl');
+    await writeFile(log, `${writeLine('m', 100, 100)}\n`);
+    await mkdir(cacheDir, { recursive: true });
+    const shard = join(cacheDir, `${createHash('sha1').update('-p-alpha').digest('hex')}.json`);
+    await writeFile(shard, 'history');
+    await chmod(shard, 0o000);
+
+    await scan({ dataDir, cachePath: cacheDir });
+    await flushCacheWrites();
+    await chmod(`${shard}.corrupt`, 0o600);
+    expect(await readFile(`${shard}.corrupt`, 'utf-8')).toBe('history');
   });
 
   it('reads a half-written last line once it is complete', async () => {
