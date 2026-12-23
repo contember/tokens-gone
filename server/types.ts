@@ -17,6 +17,8 @@ export type Entry = {
   o: number;
   /** Cache creation input tokens. */
   cc: number;
+  /** Part of `cc` written to the 1-hour cache; absent when none or when the log has no split. */
+  cc1h?: number;
   /** Cache read input tokens. */
   cr: number;
   /** Whether this entry was made in fast mode. */
@@ -84,6 +86,8 @@ export type TranscriptTokens = {
   input?: number;
   output?: number;
   cacheWrite?: number;
+  /** Part of `cacheWrite` written to the 1-hour cache. */
+  cacheWrite1h?: number;
   cacheRead?: number;
 };
 

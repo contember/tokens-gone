@@ -113,8 +113,82 @@ describe('pricing', () => {
     }
   });
 
-  it('prices sonnet 5 / 5.5 at $2/$10 per M', () => {
-    for (const model of ['claude-sonnet-5', 'claude-sonnet-5-5', 'anthropic/claude-sonnet-5.5']) {
+  // Rows of platform.claude.com/docs/en/about-claude/pricing, in its column order.
+  const CLAUDE_PRICE_LIST = [
+    ['claude-fable-5-2', 8, 10, 16, 0.2, 40],
+    ['claude-mythos-5-2', 8, 10, 16, 0.2, 40],
+    ['claude-fable-5-1', 10, 12.5, 20, 0.25, 50],
+    ['claude-mythos-5-1', 10, 12.5, 20, 0.25, 50],
+    ['claude-fable-5', 10, 12.5, 20, 1, 50],
+    ['claude-mythos-5', 10, 12.5, 20, 1, 50],
+    ['claude-opus-5-6', 4, 5, 8, 0.2, 20],
+    ['claude-opus-5-5', 4, 5, 8, 0.2, 20],
+    ['claude-opus-5', 5, 6.25, 10, 0.5, 25],
+    ['claude-opus-4-8', 5, 6.25, 10, 0.5, 25],
+    ['claude-opus-4-7', 5, 6.25, 10, 0.5, 25],
+    ['claude-opus-4-6', 5, 6.25, 10, 0.5, 25],
+    ['claude-opus-4-5', 5, 6.25, 10, 0.5, 25],
+    ['claude-opus-4-1', 15, 18.75, 30, 1.5, 75],
+    ['claude-opus-4', 15, 18.75, 30, 1.5, 75],
+    ['claude-sonnet-5-6', 2, 2.5, 4, 0.1, 10],
+    ['claude-sonnet-5-5', 2, 2.5, 4, 0.1, 10],
+    ['claude-sonnet-5', 2, 2.5, 4, 0.2, 10],
+    ['claude-sonnet-4-6', 3, 3.75, 6, 0.3, 15],
+    ['claude-sonnet-4-5', 3, 3.75, 6, 0.3, 15],
+    ['claude-sonnet-4', 3, 3.75, 6, 0.3, 15],
+    ['claude-haiku-5-5', 0.1, 0.125, 0.2, 0.01, 0.5],
+    ['claude-haiku-4-5', 1, 1.25, 2, 0.1, 5],
+  ] as const;
+
+  it.each(CLAUDE_PRICE_LIST)('matches the price list for %s on server and client', (m, input, write5m, write1h, read, output) => {
+    // 50k tokens of each type stay below every long-context threshold when priced one at a time.
+    const n = 50_000;
+    const none = { m, i: 0, o: 0, cc: 0, cr: 0, f: 0 } as const;
+    for (const [entry, rate] of [
+      [{ ...none, i: n }, input],
+      [{ ...none, cc: n }, write5m],
+      [{ ...none, cc: n, cc1h: n }, write1h],
+      [{ ...none, cr: n }, read],
+      [{ ...none, o: n }, output],
+    ] as const) {
+      const expected = (n * rate) / 1_000_000;
+      const server = costBreakdownForEntry(entry);
+      expect(server.input + server.output + server.cacheWrite + server.cacheRead).toBeCloseTo(expected, 10);
+      expect(costForEntry(entry)).toBeCloseTo(expected, 10);
+    }
+  });
+
+  it('prices the 1-hour part of the cache writes apart from the 5-minute part', () => {
+    const entry = { m: 'claude-opus-5-6', i: 0, o: 0, cc: 100_000, cc1h: 60_000, cr: 0, f: 0 } as const;
+    // 40k at $5 + 60k at $8.
+    expect(costBreakdownForEntry(entry).cacheWrite).toBeCloseTo(0.68, 10);
+    expect(costBreakdown(entry).cwrite).toBeCloseTo(0.68, 10);
+    expect(costForRequest({ input: 0, output: 0, cacheWrite: 100_000, cacheWrite1h: 60_000, cacheRead: 0 }, entry.m))
+      .toBeCloseTo(0.68, 10);
+    expect(costBreakdownForEntry({ ...entry, f: 1 }).cacheWrite).toBeCloseTo(1.36, 10);
+  });
+
+  it('applies the 200k tier once to cache writes of both lifetimes', () => {
+    // 300k writes, a third above the tier: 5-minute $3.75/$7.50, 1-hour $6/$12.
+    const entry = { m: 'claude-sonnet-4-5', i: 0, o: 0, cc: 300_000, cc1h: 100_000, cr: 0, f: 0 } as const;
+    expect(costBreakdownForEntry({ ...entry, cc1h: 0 }).cacheWrite).toBeCloseTo(1.5, 10);
+    expect(costBreakdownForEntry(entry).cacheWrite).toBeCloseTo(1.8, 10);
+    expect(costBreakdown(entry).cwrite).toBeCloseTo(1.8, 10);
+  });
+
+  it('prices a whole haiku 5.5 request higher once its prompt exceeds 100k tokens', () => {
+    const at = { m: 'claude-haiku-5-5', i: 10_000, o: 1_000, cc: 20_000, cc1h: 20_000, cr: 70_000, f: 0 } as const;
+    const over = { ...at, cr: 70_001 };
+    expect(costForEntry(at)).toBeCloseTo(0.0062, 10);
+    expect(costForEntry(over)).toBeCloseTo(0.03100005, 10);
+    for (const e of [at, over]) {
+      const server = costBreakdownForEntry(e);
+      expect(server.input + server.output + server.cacheWrite + server.cacheRead).toBeCloseTo(costForEntry(e), 12);
+    }
+  });
+
+  it('prices sonnet 5 at $2/$10 per M', () => {
+    for (const model of ['claude-sonnet-5', 'anthropic/claude-sonnet-5']) {
       const p = getPricing(model);
       expect(p?.input).toBe(2 / 1_000_000);
       expect(p?.output).toBe(10 / 1_000_000);
@@ -281,6 +355,8 @@ describe('pricing', () => {
       ['claude-opus-4-8', 2],
       ['claude-opus-5', 2],
       ['claude-opus-5-5', 2],
+      ['claude-opus-5-6', 2],
+      ['claude-fable-5-2', 2],
     ] as const) {
       const base = costForRequest(
         { input: 1000, output: 0, cacheWrite: 0, cacheRead: 0 },

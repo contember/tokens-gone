@@ -54,6 +54,11 @@ describe('summarizeUsage', () => {
     expect(s['30d'].reqs).toBe(4);
   });
 
+  it('prices the 1-hour part of the cache writes apart', () => {
+    const e = entry({ m: 'claude-opus-5-6', i: 0, o: 0, cc: 100_000, cc1h: 60_000 });
+    expect(summarizeUsage([e], NOW).today.cost).toBeCloseTo(0.68, 10);
+  });
+
   it('7d/30d are calendar windows, not rolling 168h/720h', () => {
     // NOW is Jun 15 12:00. A rolling window (now - 7*DAY = Jun 8 12:00) would
     // include this entry; the calendar window (startOfDay(now) - 6*DAY =

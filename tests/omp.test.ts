@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ompProvider } from '../server/providers/omp';
+import { piTokens } from '../server/providers/transcript';
 
 let root: string;
 let sessionsDir: string;
@@ -65,6 +66,12 @@ afterAll(async () => {
 });
 
 describe('Oh My Pi provider', () => {
+  it('reads the 1-hour cache writes of Pi and Oh My Pi transcripts', () => {
+    expect(piTokens({ usage: { cacheWrite: 12, cacheWrite1h: 7 } })).toMatchObject({ cacheWrite: 12, cacheWrite1h: 7 });
+    expect(piTokens({ usage: { cacheWrite: 12, cttl: { ephemeral5m: 5, ephemeral1h: 7 } } }))
+      .toMatchObject({ cacheWrite: 12, cacheWrite1h: 7 });
+  });
+
   it('parses OMP sessions with a distinct source and title', async () => {
     const result = await ompProvider.scan({ dataDir: sessionsDir, useCache: false });
 

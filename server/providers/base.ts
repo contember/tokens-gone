@@ -189,7 +189,7 @@ export function decideFileState<T>(
   info: FileInfo,
   cached: FileCacheRecord<T> | undefined,
 ): FileState<T> {
-  if (!cached) return { kind: 'cold' };
+  if (!cached || cached.outdated) return { kind: 'cold' };
   if (cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
     return { kind: 'unchanged', cached };
   }
@@ -305,6 +305,8 @@ export class ShardedCache<T> {
   private readonly shardOfPath = new Map<string, string>();
   /** Shard keys with changes not yet written. */
   readonly dirty = new Set<string>();
+  /** Shard files that could not be read; never overwritten, they may hold the only copy of deleted logs. */
+  readonly unreadable = new Set<string>();
   /** Single-file cache this one was migrated from; removed after the first full save. */
   legacyPath: string | undefined;
 
@@ -348,21 +350,25 @@ const TMP_SUFFIX = '.tmp';
 
 /**
  * Load every shard under `dir`, memoized per process like `loadCache`.
- * Shards of another version are skipped and an unparsable shard is renamed
- * to `*.corrupt`, so their files get re-parsed without overwriting what was
- * there. When `legacyPath` (the old single-file cache) still exists, its
- * records are migrated first and shards override them: the legacy file is
- * only deleted once every shard has been written.
+ * Records of `upgradableVersion` are loaded as `outdated`, so existing logs are
+ * parsed again while records of deleted logs survive. Shards of any other
+ * version are skipped and an unparsable shard is renamed to `*.corrupt`, so
+ * their files get re-parsed without overwriting what was there. A shard that
+ * cannot be read stays untouched and is not saved by this process. When
+ * `legacyPath` (the old single-file cache) still exists, its records are
+ * migrated first and shards override them: the legacy file is only deleted
+ * once every shard has been written.
  */
 export function loadShardedCache<T>(
   dir: string,
   version: number,
+  upgradableVersion: number,
   legacyPath: string,
   keyOf: (path: string) => string,
 ): Promise<ShardedCache<T>> {
   let memo = shardedCaches.get(dir);
   if (!memo) {
-    memo = readShardedCache<T>(dir, version, legacyPath, keyOf);
+    memo = readShardedCache<T>(dir, version, upgradableVersion, legacyPath, keyOf);
     shardedCaches.set(dir, memo);
   }
   return memo as Promise<ShardedCache<T>>;
@@ -371,11 +377,12 @@ export function loadShardedCache<T>(
 async function readShardedCache<T>(
   dir: string,
   version: number,
+  upgradableVersion: number,
   legacyPath: string,
   keyOf: (path: string) => string,
 ): Promise<ShardedCache<T>> {
   const cache = new ShardedCache<T>();
-  const legacy = await readLegacyCache<T>(legacyPath, version);
+  const legacy = await readLegacyCache<T>(legacyPath, version, upgradableVersion);
   if (legacy) {
     for (const record of Object.values(legacy.files)) cache.set(keyOf(record.path), record);
     cache.legacyPath = legacyPath;
@@ -389,31 +396,60 @@ async function readShardedCache<T>(
   const shards = await pMap(
     names.filter((name) => name.endsWith('.json')),
     16,
-    async (name) => readShard<T>(join(dir, name), version),
+    async (name) => {
+      try {
+        return await readShard<T>(join(dir, name), version, upgradableVersion);
+      } catch (err) {
+        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) cache.unreadable.add(name);
+        return undefined;
+      }
+    },
   );
   for (const shard of shards) {
     if (!shard) continue;
     for (const record of Object.values(shard.files)) cache.set(shard.key, record);
   }
-  // Shards just read match the disk; only a migration leaves work to write.
-  if (!legacy) cache.dirty.clear();
+  // Shards just read match the disk; only a migration or an upgrade leaves work to write.
+  if (!legacy) {
+    cache.dirty.clear();
+    for (const shard of shards) if (shard && shard.version !== version) cache.dirty.add(shard.key);
+  }
   return cache;
 }
 
-async function readLegacyCache<T>(path: string, version: number): Promise<CacheFile<T> | undefined> {
+/** The file when its version is usable, with the records of an upgradable one marked `outdated`. */
+function currentRecords<T, F extends CacheFile<T>>(
+  file: F,
+  version: number,
+  upgradableVersion: number,
+): F | undefined {
+  if (file.version === version) return file;
+  if (file.version !== upgradableVersion) return undefined;
+  for (const record of Object.values(file.files)) record.outdated = true;
+  return file;
+}
+
+async function readLegacyCache<T>(
+  path: string,
+  version: number,
+  upgradableVersion: number,
+): Promise<CacheFile<T> | undefined> {
   const raw = await readFile(path, 'utf-8').catch(() => null);
   if (raw == null) return undefined;
   try {
     const data = JSON.parse(raw) as CacheFile<T>;
-    return data?.version === version && data.files ? data : undefined;
+    return data?.files ? currentRecords(data, version, upgradableVersion) : undefined;
   } catch {
     return undefined;
   }
 }
 
-async function readShard<T>(path: string, version: number): Promise<ShardFile<T> | undefined> {
-  const raw = await readFile(path, 'utf-8').catch(() => null);
-  if (raw == null) return undefined;
+async function readShard<T>(
+  path: string,
+  version: number,
+  upgradableVersion: number,
+): Promise<ShardFile<T> | undefined> {
+  const raw = await readFile(path, 'utf-8');
   let data: ShardFile<T>;
   try {
     data = JSON.parse(raw) as ShardFile<T>;
@@ -421,7 +457,8 @@ async function readShard<T>(path: string, version: number): Promise<ShardFile<T>
     await rename(path, `${path}.corrupt`).catch(() => undefined);
     return undefined;
   }
-  return data?.version === version && typeof data.key === 'string' && data.files ? data : undefined;
+  if (typeof data?.key !== 'string' || !data.files) return undefined;
+  return currentRecords(data, version, upgradableVersion);
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -502,7 +539,13 @@ export function saveShardedCache<T>(dir: string, version: number, cache: Sharded
         return;
       }
       for (const key of keys) {
-        const path = join(dir, shardFileName(key));
+        const name = shardFileName(key);
+        if (cache.unreadable.has(name)) {
+          cache.dirty.add(key);
+          failed = true;
+          continue;
+        }
+        const path = join(dir, name);
         try {
           const body = cache.serialize(key, version);
           if (body === undefined) {

@@ -537,6 +537,7 @@ function addTranscriptUsage(stats: TranscriptStats, entry: TranscriptEntry): voi
       i: input,
       o: output,
       cc: cacheWrite,
+      cc1h: entry.tokens.cacheWrite1h,
       cr: cacheRead,
       f: entry.fast ?? 0,
     });

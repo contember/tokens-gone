@@ -7,6 +7,8 @@ export type Entry = {
   i: number;
   o: number;
   cc: number;
+  /** Part of `cc` written to the 1-hour cache; absent when none or when the log has no split. */
+  cc1h?: number;
   cr: number;
   f: 0 | 1;
   /** Explicit USD cost components from providers that log authoritative cost. */
@@ -85,6 +87,8 @@ export type TranscriptTokens = {
   input?: number;
   output?: number;
   cacheWrite?: number;
+  /** Part of `cacheWrite` written to the 1-hour cache. */
+  cacheWrite1h?: number;
   cacheRead?: number;
 };
 

@@ -79,6 +79,8 @@ export type FileCacheRecord<TExtra = unknown> = {
    * starts here. Absent on records written before it existed (use `size`).
    */
   offset?: number;
+  /** Read from an older cache version: parsed again as long as the log exists. */
+  outdated?: true;
   entries: Entry[];
 } & TExtra;
 
