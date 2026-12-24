@@ -33,6 +33,7 @@ import {
   startSpinner,
 } from './startupLog.ts';
 import { renderUsageSummary, summarizeUsage } from './summary.ts';
+import { singleFlight } from './singleFlight.ts';
 import { rankRequests, type RequestHarness } from './requests.ts';
 import type { Entry, SessionMeta, UsageRow } from './types.ts';
 import { UsageIndex } from './usageIndex.ts';
@@ -142,23 +143,17 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 
   const index = new UsageIndex();
   let cached: Cache | null = null;
-  let inFlight: Promise<void> | null = null;
 
-  async function refresh(): Promise<void> {
-    if (inFlight) return inFlight;
-    inFlight = (async () => {
-      const { lists, ...result } = await runScan();
-      index.update(lists);
-      cached = {
-        ...result,
-        requests: index.size,
-        rows: index.rows,
-        generatedAt: Date.now(),
-      };
-      inFlight = null;
-    })();
-    return inFlight;
-  }
+  const refresh = singleFlight(async () => {
+    const { lists, ...result } = await runScan();
+    index.update(lists);
+    cached = {
+      ...result,
+      requests: index.size,
+      rows: index.rows,
+      generatedAt: Date.now(),
+    };
+  });
 
   function providerForSession(sessionId: string): Provider | undefined {
     const first = index.session(sessionId)?.entries[0];
