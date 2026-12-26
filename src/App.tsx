@@ -133,9 +133,10 @@ function LoadError({
   retrying: boolean;
 }) {
   return (
-    <div className="error load-error" role="alert">
-      <span>Could not load usage data. {message}</span>
-      <button type="button" onClick={onRetry} disabled={retrying}>
+    <div className="error load-error">
+      <span role="alert">Could not load usage data. {message}</span>
+      {/* Not `disabled`: that would drop keyboard focus on every retry. */}
+      <button type="button" onClick={retrying ? undefined : onRetry} aria-disabled={retrying}>
         {retrying ? 'Retrying' : 'Retry'}
       </button>
     </div>
