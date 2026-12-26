@@ -869,7 +869,7 @@ function roleShort(role: TranscriptEntry['role']): string {
   return 'E';
 }
 
-function errorMessage(value: unknown): string | undefined {
+export function errorMessage(value: unknown): string | undefined {
   if (!isRecord(value)) return undefined;
   const error = value.error;
   return typeof error === 'string' ? error : undefined;

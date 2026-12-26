@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { ApiData, Filters, UsageRow } from './types';
 import {
   activityStats,
@@ -18,7 +18,7 @@ import { ActivityHeatmap, type HeatmapMode } from './components/ActivityHeatmap'
 import { BreakdownTable } from './components/BreakdownTable';
 import { Hero } from './components/Hero';
 import { HourGrid } from './components/HourGrid';
-import { SessionDetail } from './components/SessionDetail';
+import { errorMessage, SessionDetail } from './components/SessionDetail';
 import { SessionTable } from './components/SessionTable';
 import { RequestTable } from './components/RequestTable';
 import type { SessionInfo } from './aggregate';
@@ -42,21 +42,24 @@ export function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(false);
 
+  async function load() {
+    const r = await fetchOk('/api/data');
+    const body: ApiData = await r.json();
+    setData(body);
+    setErr(null);
+  }
+
   useEffect(() => {
-    fetch('/api/data')
-      .then((r) => r.json())
-      .then(setData)
-      .catch((e) => setErr(String(e)));
+    load().catch((e) => setErr(errorText(e)));
   }, []);
 
   async function refresh() {
     setRefreshing(true);
     try {
-      await fetch('/api/refresh', { method: 'POST' });
-      const r = await fetch('/api/data');
-      setData(await r.json());
+      await fetchOk('/api/refresh', { method: 'POST' });
+      await load();
     } catch (e) {
-      setErr(String(e));
+      setErr(errorText(e));
     } finally {
       setRefreshing(false);
     }
@@ -85,17 +88,19 @@ export function App() {
     };
   }, [autoRefresh]);
 
-  if (err) return <div className="app"><div className="error">{err}</div></div>;
+  const loadError = err !== null && <LoadError message={err} onRetry={refresh} retrying={refreshing} />;
+
   if (!data)
     return (
       <div className="app">
-        <div className="loading">Reading transcripts…</div>
+        {loadError || <div className="loading">Reading transcripts…</div>}
       </div>
     );
 
   return (
     <Dashboard
       data={data}
+      loadError={loadError}
       filters={filters}
       setFilters={setFilters}
       onRefresh={refresh}
@@ -106,8 +111,40 @@ export function App() {
   );
 }
 
+/** Fetches `url`; an error status throws with the server's `{ error }` message. */
+async function fetchOk(url: string, init?: RequestInit): Promise<Response> {
+  const r = await fetch(url, init);
+  if (r.ok) return r;
+  const body: unknown = await r.json().catch(() => null);
+  throw new Error(errorMessage(body) ?? `${r.status} ${r.statusText}`);
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function LoadError({
+  message,
+  onRetry,
+  retrying,
+}: {
+  message: string;
+  onRetry: () => void;
+  retrying: boolean;
+}) {
+  return (
+    <div className="error load-error" role="alert">
+      <span>Could not load usage data. {message}</span>
+      <button type="button" onClick={onRetry} disabled={retrying}>
+        {retrying ? 'Retrying' : 'Retry'}
+      </button>
+    </div>
+  );
+}
+
 function Dashboard({
   data,
+  loadError,
   filters,
   setFilters,
   onRefresh,
@@ -116,6 +153,7 @@ function Dashboard({
   onToggleAutoRefresh,
 }: {
   data: ApiData;
+  loadError: ReactNode;
   filters: Filters;
   setFilters: (f: Filters) => void;
   onRefresh: () => void;
@@ -324,6 +362,8 @@ function Dashboard({
           </button>
         </div>
       </header>
+
+      {loadError}
 
       <ActiveFilters filters={filters} setFilters={setFilters} entries={data.entries} />
 
