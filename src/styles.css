@@ -1331,6 +1331,23 @@ td.cell-decomp .decomp {
   font-size: 12px;
 }
 
+.load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  margin-bottom: var(--s-4);
+  color: var(--t-1);
+}
+
+.load-error span {
+  overflow-wrap: anywhere;
+}
+
+.load-error button {
+  flex-shrink: 0;
+}
+
 /* ── tooltip primitive ─────────────────────────────────── */
 
 [data-tooltip] {

@@ -131,7 +131,7 @@ bun run dev                # backend on :27821 + vite on :5173 (open :5173)
 bun run dev:server         # just the backend (--hot)
 bun run dev:client         # just vite
 
-bun test
+bun test                   # needs Chrome or Chromium for the page test
 bun run typecheck
 bun run build              # vite build + esbuild bundle of the server CLI
 ```
