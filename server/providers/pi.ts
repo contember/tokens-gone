@@ -16,7 +16,6 @@
  * cost components instead of depending solely on the static pricing table.
  */
 
-import { stat } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
@@ -31,11 +30,18 @@ import type {
 import { emptyResult } from './types.ts';
 import {
   decideFileState,
+  holdsLess,
+  ifPresent,
   JsonlLines,
   listJsonlFiles,
   loadCache,
+  logFileOnDisk,
+  parseWhole,
+  plainLogPath,
   pMap,
+  recordSize,
   saveCache,
+  statLog,
   type FileInfo,
 } from './base.ts';
 import {
@@ -338,7 +344,7 @@ async function parseFile(
 
     const entry: Entry = {
       t,
-      p: projectName ?? fallbackProjectName(path, sessionsDir),
+      p: projectName ?? fallbackProjectName(plainLogPath(path), sessionsDir),
       s: sessionId ?? '',
       m: model,
       i: input,
@@ -391,43 +397,40 @@ async function scanPiJsonl(
   const newFiles: Record<string, FileCacheRecord<PiExtra>> = {};
   const sessionMeta: Record<string, SessionMeta> = {};
 
-  const fileStats = await pMap(files, concurrency, async (path) => {
-    try {
-      const s = await stat(path);
-      return { path, size: s.size, mtimeMs: s.mtimeMs };
-    } catch {
-      return null;
-    }
-  });
+  const fileStats = await pMap(files, concurrency, statLog);
 
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
     concurrency,
-    async (info) => {
-      const state = decideFileState<PiExtra>(info, cache.files[info.path]);
+    async (listed) => {
+      const previous = cache.files[listed.path];
+      const state = decideFileState<PiExtra>(listed, previous);
+
+      const reuse = (record: FileCacheRecord<PiExtra>): void => {
+        newFiles[listed.path] = record;
+        cachedFiles++;
+        for (const e of record.entries) allEntries.push(e);
+        addSessionMeta(sessionMeta, record.sessionId, record.summary, record.firstPrompt, record.cwd);
+      };
 
       if (state.kind === 'unchanged') {
-        newFiles[info.path] = state.cached;
-        cachedFiles++;
-        for (const e of state.cached.entries) allEntries.push(e);
-        addSessionMeta(
-          sessionMeta,
-          state.cached.sessionId,
-          state.cached.summary,
-          state.cached.firstPrompt,
-          state.cached.cwd,
-        );
+        reuse(state.cached);
         return;
       }
 
       if (state.kind === 'appended') {
-        const parsed = await parseFile(info.path, sessionsDir, config.id, state.fromOffset, {
+        const primed = {
           sessionId: state.cached.sessionId,
           projectName: state.cached.projectName,
           firstPrompt: state.cached.firstPrompt,
           summary: state.cached.summary,
           cwd: state.cached.cwd,
-        });
+        };
+        const parsed = await ifPresent(() => parseFile(listed.file, sessionsDir, config.id, state.fromOffset, primed));
+        if (!parsed) {
+          reuse(state.cached);
+          return;
+        }
         parsedLines += parsed.lines;
         const merged = [...state.cached.entries, ...parsed.entries];
         const sessionIdMerged = state.cached.sessionId ?? parsed.sessionId;
@@ -436,10 +439,10 @@ async function scanPiJsonl(
         const projectNameMerged = state.cached.projectName ?? parsed.projectName;
         const cwdMerged = state.cached.cwd ?? parsed.cwd;
         const record: FileCacheRecord<PiExtra> = {
-          path: info.path,
-          size: info.size,
+          path: listed.path,
+          size: listed.size,
           offset: parsed.offset,
-          mtimeMs: info.mtimeMs,
+          mtimeMs: listed.mtimeMs,
           entries: merged,
           sessionId: sessionIdMerged,
           firstPrompt: firstPromptMerged,
@@ -447,17 +450,26 @@ async function scanPiJsonl(
           projectName: projectNameMerged,
           cwd: cwdMerged,
         };
-        newFiles[info.path] = record;
+        newFiles[listed.path] = record;
         for (const e of merged) allEntries.push(e);
         addSessionMeta(sessionMeta, sessionIdMerged, summaryMerged, firstPromptMerged, cwdMerged);
         return;
       }
 
-      const parsed = await parseFile(info.path, sessionsDir, config.id, 0);
+      const read = await parseWhole(listed, (file) => parseFile(file, sessionsDir, config.id, 0));
+      if (!read) {
+        if (previous) reuse(previous);
+        return;
+      }
+      const { info, parsed } = read;
+      if (previous && holdsLess(info, parsed, previous)) {
+        reuse({ ...previous, mtimeMs: info.mtimeMs });
+        return;
+      }
       parsedLines += parsed.lines;
       const record: FileCacheRecord<PiExtra> = {
         path: info.path,
-        size: info.size,
+        size: recordSize(info, parsed),
         offset: parsed.offset,
         mtimeMs: info.mtimeMs,
         entries: parsed.entries,
@@ -474,7 +486,7 @@ async function scanPiJsonl(
   );
 
   if (useCache) {
-    const fileSetChanged = files.length !== Object.keys(cache.files).length;
+    const fileSetChanged = Object.keys(newFiles).length !== Object.keys(cache.files).length;
     if (parsedLines > 0 || fileSetChanged) {
       void saveCache(cachePath, { version: CACHE_VERSION, files: newFiles });
     }
@@ -511,11 +523,12 @@ async function readPiJsonlTranscript(
   const files = await transcriptFiles(sessionsDir, cachePath, sessionId, useCacheIndex);
   const streams: SessionTranscript['streams'] = [];
 
-  await pMap(files, concurrency, async (path) => {
+  await pMap(files, concurrency, async (file) => {
+    const path = plainLogPath(file);
     const entries: TranscriptEntry[] = [];
     let fileSessionId: string | undefined;
     try {
-      await readJsonlObjects(path, (json, lineNo) => {
+      await readJsonlObjects(file, (json, lineNo) => {
         const type = stringField(json, 'type');
         if (type === 'session') {
           const session = recordField(json, 'session') ?? json;
@@ -563,7 +576,8 @@ async function transcriptFiles(
     if (cachedMatches.length > 0) {
       const paths = new Set<string>();
       for (const record of cachedMatches) {
-        if (existsSync(record.path)) paths.add(record.path);
+        const file = logFileOnDisk(record.path);
+        if (file) paths.add(file);
       }
       return [...paths];
     }

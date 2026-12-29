@@ -1,7 +1,7 @@
 /**
  * Claude Code provider.
  *
- * Reads `~/.claude/projects/**\/*.jsonl`. Each `.jsonl` is a session log
+ * Reads `~/.claude/projects/**\/*.jsonl` (also packed as `.zst` or `.gz`). Each `.jsonl` is a session log
  * with one JSON object per line. Assistant messages carry `usage.{input_tokens,
  * output_tokens, cache_creation_input_tokens, cache_read_input_tokens}` which
  * maps 1:1 onto our `Entry` shape; `cache_creation.ephemeral_1h_input_tokens`
@@ -21,7 +21,7 @@
  * message extracted from the JSONL itself.
  */
 
-import { readdir, stat, readFile, open } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import { homedir } from 'node:os';
@@ -35,12 +35,19 @@ import type {
 import { emptyResult } from './types.ts';
 import {
   decideFileState,
+  holdsLess,
+  ifPresent,
   JsonlLines,
   listJsonlFiles,
   loadShardedCache,
+  logFileOnDisk,
+  parseWhole,
+  plainLogPath,
   pMap,
+  recordSize,
   saveShardedCache,
   ShardedCache,
+  statLog,
   type FileInfo,
 } from './base.ts';
 import {
@@ -180,23 +187,15 @@ async function loadSessionMeta(projectsDir: string): Promise<Record<string, Sess
  * logs start with system/user/assistant records that all carry cwd, so
  * the first one is essentially always within the first few KB. 64KB is
  * conservative and saves us from streaming 50MB files just to peek one
- * field. Plain fd reads (no stream pipeline) keep async error semantics
- * trivially correct under bun's strict unhandled-error detection.
+ * field.
  */
 const PEEK_BYTES = 64 * 1024;
 
 async function peekCwd(path: string): Promise<string | undefined> {
-  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  const file = logFileOnDisk(path);
+  if (!file) return undefined;
   try {
-    fh = await open(path, 'r');
-    const buf = Buffer.alloc(PEEK_BYTES);
-    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
-    if (bytesRead === 0) return undefined;
-    const text = buf.toString('utf-8', 0, bytesRead);
-    // Drop the trailing partial line so JSON.parse doesn't choke on it.
-    const lastNl = text.lastIndexOf('\n');
-    const usable = lastNl === -1 ? text : text.slice(0, lastNl);
-    for (const line of usable.split('\n')) {
+    for await (const line of new JsonlLines(file, 0, PEEK_BYTES)) {
       if (line.indexOf('"cwd"') === -1) continue;
       try {
         const json = JSON.parse(line);
@@ -209,8 +208,6 @@ async function peekCwd(path: string): Promise<string | undefined> {
     // File may have been deleted between scans (Claude Code's cleanup
     // sweep), unreadable, or otherwise broken — skip and let the caller
     // try the next file in the dir.
-  } finally {
-    await fh?.close().catch(() => undefined);
   }
   return undefined;
 }
@@ -650,21 +647,14 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
   let parsedLines = 0;
   const changes: FileChange[] = [];
 
-  const fileStats = await pMap(files, concurrency, async (path) => {
-    try {
-      const s = await stat(path);
-      return { path, size: s.size, mtimeMs: s.mtimeMs };
-    } catch {
-      return null;
-    }
-  });
+  const fileStats = await pMap(files, concurrency, statLog);
 
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
     concurrency,
-    async (info) => {
-      const previous = cache.get(info.path);
-      const fileState = decideFileState<ClaudeExtra>(info, previous);
+    async (listed) => {
+      const previous = cache.get(listed.path);
+      const fileState = decideFileState<ClaudeExtra>(listed, previous);
 
       if (fileState.kind === 'unchanged') {
         cachedFiles++;
@@ -678,16 +668,17 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
       if (fileState.kind === 'appended') {
         // The new tail can complete a streaming response whose earlier chunks
         // are already cached, so we merge then dedup-by-hash again.
-        const parsed = await parseFile(info.path, placeholderName, fileState.fromOffset);
+        const parsed = await ifPresent(() => parseFile(listed.file, placeholderName, fileState.fromOffset));
+        if (!parsed) return;
         parsedLines += parsed.lines;
         const cached = fileState.cached;
         changes.push({
           kind: 'appended',
           previous,
           record: {
-            path: info.path,
-            size: info.size,
-            mtimeMs: info.mtimeMs,
+            path: listed.path,
+            size: listed.size,
+            mtimeMs: listed.mtimeMs,
             offset: parsed.offset,
             entries: dedupByHash([...cached.entries, ...parsed.entries]),
             sessionId: cached.sessionId ?? parsed.sessionId,
@@ -700,11 +691,18 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
       }
 
       // Cold or invalidated — parse the whole file and dedup intra-file.
-      const parsed = await parseFile(info.path, placeholderName, 0);
+      const read = await parseWhole(listed, (file) => parseFile(file, placeholderName, 0));
+      // The record of a log that cannot be read stays as it is.
+      if (!read) return;
+      const { info, parsed } = read;
+      if (previous && holdsLess(info, parsed, previous)) {
+        cache.set(dirOf(info.path), { ...previous, mtimeMs: info.mtimeMs });
+        return;
+      }
       parsedLines += parsed.lines;
       const record: ClaudeRecord = {
         path: info.path,
-        size: info.size,
+        size: recordSize(info, parsed),
         mtimeMs: info.mtimeMs,
         offset: parsed.offset,
         entries: dedupByHash(parsed.entries),
@@ -829,10 +827,11 @@ async function readClaudeTranscript(
   const files = await transcriptFiles(projectsDir, cacheDir, sessionId, useCacheIndex);
   const streams: SessionTranscript['streams'] = [];
 
-  await pMap(files, concurrency, async (path) => {
+  await pMap(files, concurrency, async (file) => {
+    const path = plainLogPath(file);
     const entries: TranscriptEntry[] = [];
     try {
-      await readJsonlObjects(path, (json, lineNo) => {
+      await readJsonlObjects(file, (json, lineNo) => {
         const lineSessionId = stringField(json, 'sessionId') ?? stringField(json, 'session_id');
         if (lineSessionId !== sessionId) return;
         entries.push(...claudeLineEntries(json, path, lineNo, streamKindFromPath(path) === 'subagent'));
@@ -879,7 +878,8 @@ async function transcriptFiles(
     for (const record of cache.records()) {
       if (record.sessionId !== sessionId) continue;
       matched = true;
-      if (existsSync(record.path)) paths.add(record.path);
+      const file = logFileOnDisk(record.path);
+      if (file) paths.add(file);
     }
     if (matched) return [...paths];
   }

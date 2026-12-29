@@ -1,7 +1,8 @@
 /**
  * Codex CLI provider.
  *
- * Reads `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` — one JSONL per
+ * Reads `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (also packed as
+ * `.zst` or `.gz`) — one JSONL per
  * Codex session.
  *
  * Codex JSONL anatomy (relevant subset):
@@ -22,7 +23,6 @@
  * sessions parse cleanly but contribute zero entries.
  */
 
-import { stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -36,11 +36,18 @@ import type {
 import { emptyResult } from './types.ts';
 import {
   decideFileState,
+  holdsLess,
+  ifPresent,
   JsonlLines,
   listJsonlFiles,
   loadCache,
+  logFileOnDisk,
+  parseWhole,
+  plainLogPath,
   pMap,
+  recordSize,
   saveCache,
+  statLog,
   type FileInfo,
 } from './base.ts';
 import {
@@ -326,41 +333,51 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
     if (state.sessionId && meta) sessionMeta[state.sessionId] = meta;
   };
 
-  const fileStats = await pMap(files, concurrency, async (path) => {
-    try {
-      const s = await stat(path);
-      return { path, size: s.size, mtimeMs: s.mtimeMs };
-    } catch {
-      return null;
-    }
-  });
+  const fileStats = await pMap(files, concurrency, statLog);
 
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
     concurrency,
-    async (info) => {
-      const state = decideFileState<CodexExtra>(info, cache.files[info.path]);
+    async (listed) => {
+      const previous = cache.files[listed.path];
+      const state = decideFileState<CodexExtra>(listed, previous);
+
+      const reuse = (record: FileCacheRecord<CodexExtra>): void => {
+        newFiles[listed.path] = record;
+        cachedFiles++;
+        for (const e of record.entries) allEntries.push(e);
+        addSessionMeta(record.state);
+      };
 
       if (state.kind === 'unchanged') {
-        newFiles[info.path] = state.cached;
-        cachedFiles++;
-        for (const e of state.cached.entries) allEntries.push(e);
-        addSessionMeta(state.cached.state);
+        reuse(state.cached);
         return;
       }
 
       // A tail parse resumes the cached parser state, so it ends exactly
       // where a full re-parse of the whole file would.
-      const parsed =
+      const read =
         state.kind === 'appended'
-          ? await parseFile(info.path, state.fromOffset, state.cached.state)
-          : await parseFile(info.path, 0);
+          ? await ifPresent(async () => ({
+              info: listed,
+              parsed: await parseFile(listed.file, state.fromOffset, state.cached.state),
+            }))
+          : await parseWhole(listed, (file) => parseFile(file, 0));
+      if (!read) {
+        if (previous) reuse(previous);
+        return;
+      }
+      const { info, parsed } = read;
+      if (previous && holdsLess(info, parsed, previous)) {
+        reuse({ ...previous, mtimeMs: info.mtimeMs });
+        return;
+      }
       parsedLines += parsed.lines;
       const entries =
         state.kind === 'appended' ? [...state.cached.entries, ...parsed.entries] : parsed.entries;
       newFiles[info.path] = {
         path: info.path,
-        size: info.size,
+        size: recordSize(info, parsed),
         offset: parsed.offset,
         mtimeMs: info.mtimeMs,
         entries,
@@ -374,7 +391,7 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
   if (useCache) {
     // Same skip-when-clean + background-write strategy as the Claude
     // provider — see its comment for the reasoning.
-    const fileSetChanged = files.length !== Object.keys(cache.files).length;
+    const fileSetChanged = Object.keys(newFiles).length !== Object.keys(cache.files).length;
     if (parsedLines > 0 || fileSetChanged) {
       void saveCache(cachePath, { version: CACHE_VERSION, files: newFiles });
     }
@@ -409,12 +426,13 @@ async function readCodexTranscript(
   const files = await transcriptFiles(sessionsDir, cachePath, sessionId, useCacheIndex);
   const streams: SessionTranscript['streams'] = [];
 
-  await pMap(files, concurrency, async (path) => {
+  await pMap(files, concurrency, async (file) => {
+    const path = plainLogPath(file);
     const entries: TranscriptEntry[] = [];
     let fileSessionId: string | undefined;
     let currentModel: string | undefined;
     try {
-      await readJsonlObjects(path, (json, lineNo) => {
+      await readJsonlObjects(file, (json, lineNo) => {
         const type = stringField(json, 'type');
         const payload = recordField(json, 'payload');
         if (type === 'session_meta' && payload) {
@@ -465,7 +483,8 @@ async function transcriptFiles(
     if (cachedMatches.length > 0) {
       const paths = new Set<string>();
       for (const record of cachedMatches) {
-        if (existsSync(record.path)) paths.add(record.path);
+        const file = logFileOnDisk(record.path);
+        if (file) paths.add(file);
       }
       return [...paths];
     }

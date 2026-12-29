@@ -1,5 +1,3 @@
-import { createReadStream } from 'node:fs';
-import { createInterface } from 'node:readline';
 import { basename, relative, sep } from 'node:path';
 import type {
   Entry,
@@ -12,6 +10,7 @@ import type {
   TranscriptStream,
   TranscriptTokens,
 } from '../types.ts';
+import { JsonlLines } from './base.ts';
 
 /**
  * Reconcile raw transcript usage with the globally deduplicated session
@@ -80,9 +79,7 @@ export async function readJsonlObjects(
   onObject: (json: Record<string, unknown>, lineNo: number) => void,
 ): Promise<number> {
   let lineNo = 0;
-  const stream = createReadStream(path, { encoding: 'utf-8' });
-  const rl = createInterface({ input: stream, crlfDelay: Infinity });
-  for await (const line of rl) {
+  for await (const line of new JsonlLines(path, 0)) {
     lineNo++;
     if (!line.trim()) continue;
     let parsed: unknown;
