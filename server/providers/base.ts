@@ -1,7 +1,7 @@
 /**
  * Shared low-level helpers used by every provider:
  *   - `pMap`   — bounded-concurrency map (ulimit safety on macOS)
- *   - `listJsonlFiles` — recursive walker that yields *.jsonl paths
+ *   - `listJsonlFiles` — recursive walker that yields *.jsonl paths, packed ones too
  *   - `loadCache` / `saveCache` — disk-cache I/O with versioned envelope
  *   - `loadShardedCache` / `saveShardedCache` — the same, split into shard files
  *   - `JsonlLines` — line reader that tracks where a tail read resumes
@@ -13,8 +13,12 @@
  */
 
 import { createHash } from 'node:crypto';
+import { createReadStream, existsSync } from 'node:fs';
 import { readdir, readFile, mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { pipeline } from 'node:stream';
+// A named import of createZstdDecompress fails to load on Node versions that lack it.
+import * as zlib from 'node:zlib';
 import type { CacheFile, FileCacheRecord } from './types.ts';
 
 /**
@@ -40,7 +44,30 @@ export async function pMap<T, R>(
 }
 
 /**
- * Recursively collect every `*.jsonl` file under `root`. Errors on unreadable
+ * A log can be packed in place: `x.jsonl` becomes `x.jsonl.zst` (Codex reads
+ * such rollouts itself) or `x.jsonl.gz`, with the same mtime. Its cache record
+ * and its displayed path stay those of the plain file.
+ */
+const PACKED_SUFFIXES = ['.zst', '.gz'] as const;
+
+function packedSuffix(path: string): string | undefined {
+  return PACKED_SUFFIXES.find((suffix) => path.endsWith(`.jsonl${suffix}`));
+}
+
+/** Path the log has, or had, when it is not packed. */
+export function plainLogPath(file: string): string {
+  const suffix = packedSuffix(file);
+  return suffix === undefined ? file : file.slice(0, -suffix.length);
+}
+
+/** The file that holds the log with this plain path now, packed or not. */
+export function logFileOnDisk(plainPath: string): string | undefined {
+  return [plainPath, ...PACKED_SUFFIXES.map((suffix) => plainPath + suffix)].find((file) => existsSync(file));
+}
+
+/**
+ * Recursively collect every `*.jsonl` file under `root`, and the packed file
+ * of each log that has no plain one. Errors on unreadable
  * directories are swallowed — a deleted/permission-denied subdir shouldn't
  * fail the whole scan.
  */
@@ -60,14 +87,16 @@ export async function listJsonlFiles(root: string): Promise<string[]> {
       return;
     }
     const subdirs: string[] = [];
+    const logs = new Map<string, string>();
     for (const e of entries) {
-      const full = join(dir, e.name);
-      if (e.isFile && e.name.endsWith('.jsonl')) {
-        out.push(full);
-      } else if (e.isDirectory) {
-        subdirs.push(full);
+      if (e.isDirectory) {
+        subdirs.push(join(dir, e.name));
+        continue;
       }
+      const plain = plainLogPath(e.name);
+      if (e.isFile && plain.endsWith('.jsonl') && (plain === e.name || !logs.has(plain))) logs.set(plain, e.name);
     }
+    for (const name of logs.values()) out.push(join(dir, name));
     await Promise.all(subdirs.map(walk));
   }
 
@@ -167,7 +196,51 @@ export async function flushCacheWrites(): Promise<void> {
   await Promise.allSettled([...pendingWrites.values()]);
 }
 
-export type FileInfo = { path: string; size: number; mtimeMs: number };
+export type FileInfo = {
+  /** Plain path of the log; its cache record is stored under it. */
+  path: string;
+  /** The file to read: `path` itself, or its packed copy. */
+  file: string;
+  packed: boolean;
+  /** Size of `file`. */
+  size: number;
+  mtimeMs: number;
+};
+
+/** Null when the file is gone. */
+export async function statLog(file: string): Promise<FileInfo | null> {
+  try {
+    const s = await stat(file);
+    const path = plainLogPath(file);
+    return { path, file, packed: path !== file, size: s.size, mtimeMs: s.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+/** Size for the cache record: always that of the plain file, so unpacking a log leaves its record valid. */
+export function recordSize(info: FileInfo, parsed: { offset: number }): number {
+  return info.packed ? parsed.offset : info.size;
+}
+
+const warnedPacked = new Set<string>();
+
+/**
+ * Parse a log. A packed one that cannot be read (corrupt, or zstd on an older
+ * Node) is reported once and gives undefined, so it does not fail the scan.
+ */
+export async function parsePackable<T>(info: FileInfo, parse: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await parse();
+  } catch (err) {
+    if (!info.packed) throw err;
+    if (!warnedPacked.has(info.file)) {
+      warnedPacked.add(info.file);
+      console.warn(`tokens-gone: could not read packed log ${info.file}:`, err instanceof Error ? err.message : err);
+    }
+    return undefined;
+  }
+}
 
 export type FileState<T> =
   /** Cached file is byte-identical — return its entries verbatim. */
@@ -184,15 +257,19 @@ export type FileState<T> =
  * backwards — a backwards mtime usually means the file was rewritten and
  * we should re-parse from scratch to be safe. The tail starts at the
  * record's `offset` (end of the last complete line), not at its size.
+ *
+ * Packing keeps the mtime and changes the size, so a packed log is compared by
+ * mtime alone. It never grows: any other mtime means a full re-parse.
  */
 export function decideFileState<T>(
   info: FileInfo,
   cached: FileCacheRecord<T> | undefined,
 ): FileState<T> {
   if (!cached || cached.outdated) return { kind: 'cold' };
-  if (cached.size === info.size && cached.mtimeMs === info.mtimeMs) {
+  if (cached.mtimeMs === info.mtimeMs && (info.packed || cached.size === info.size)) {
     return { kind: 'unchanged', cached };
   }
+  if (info.packed) return { kind: 'cold' };
   const fromOffset = cached.offset ?? cached.size;
   if (info.size > cached.size && info.size >= fromOffset && cached.mtimeMs <= info.mtimeMs) {
     return { kind: 'appended', cached, fromOffset };
@@ -211,8 +288,41 @@ function isJson(text: string): boolean {
   }
 }
 
+/** Each chunk is valid only until the next one is read. */
+async function* plainChunks(path: string, start: number): AsyncGenerator<Buffer> {
+  const fh = await open(path, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    let pos = start;
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+      if (bytesRead === 0) return;
+      pos += bytesRead;
+      yield buf.subarray(0, bytesRead);
+    }
+  } finally {
+    await fh.close();
+  }
+}
+
+async function* unpackedChunks(path: string): AsyncGenerator<Buffer> {
+  const gzip = path.endsWith('.gz');
+  if (!gzip && typeof zlib.createZstdDecompress !== 'function') {
+    throw new Error('reading .zst needs Node 22.15 or newer');
+  }
+  const unpack = gzip ? zlib.createGunzip() : zlib.createZstdDecompress();
+  // An error of either stream destroys `unpack`, which makes the loop below throw it.
+  pipeline(createReadStream(path), unpack, () => undefined);
+  try {
+    for await (const chunk of unpack) yield chunk;
+  } finally {
+    unpack.destroy();
+  }
+}
+
 /**
- * Line reader for append-only JSONL logs that tracks where to resume.
+ * Line reader for append-only JSONL logs that tracks where to resume. A packed
+ * log is read whole, with offsets of its plain content.
  *
  * `endOffset` is the byte offset just past the last complete line yielded.
  * A final line without a trailing newline is yielded only when it is valid
@@ -230,44 +340,36 @@ export class JsonlLines implements AsyncIterable<string> {
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<string> {
-    const fh = await open(this.path, 'r');
-    try {
-      const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-      // Bytes of the current line that started in an earlier chunk.
-      let carry: Buffer[] = [];
-      let pos = this.start;
-      while (true) {
-        const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
-        if (bytesRead === 0) break;
-        const chunkStart = pos;
-        pos += bytesRead;
-        const chunk = buf.subarray(0, bytesRead);
-        let lineStart = 0;
-        let nl: number;
-        while ((nl = chunk.indexOf(0x0a, lineStart)) !== -1) {
-          let line: Buffer = chunk.subarray(lineStart, nl);
-          if (carry.length > 0) {
-            carry.push(line);
-            line = Buffer.concat(carry);
-            carry = [];
-          }
-          lineStart = nl + 1;
-          this.endOffset = chunkStart + lineStart;
-          const end = line.length > 0 && line[line.length - 1] === 0x0d ? line.length - 1 : line.length;
-          yield line.toString('utf-8', 0, end);
+    const packed = packedSuffix(this.path) !== undefined;
+    // Bytes of the current line that started in an earlier chunk.
+    let carry: Buffer[] = [];
+    let pos = packed ? 0 : this.start;
+    for await (const chunk of packed ? unpackedChunks(this.path) : plainChunks(this.path, pos)) {
+      const chunkStart = pos;
+      pos += chunk.length;
+      let lineStart = 0;
+      let nl: number;
+      while ((nl = chunk.indexOf(0x0a, lineStart)) !== -1) {
+        let line: Buffer = chunk.subarray(lineStart, nl);
+        if (carry.length > 0) {
+          carry.push(line);
+          line = Buffer.concat(carry);
+          carry = [];
         }
-        // `buf` is reused by the next read, so the partial tail must be copied.
-        if (lineStart < bytesRead) carry.push(Buffer.from(chunk.subarray(lineStart)));
+        lineStart = nl + 1;
+        this.endOffset = chunkStart + lineStart;
+        const end = line.length > 0 && line[line.length - 1] === 0x0d ? line.length - 1 : line.length;
+        yield line.toString('utf-8', 0, end);
       }
-      if (carry.length > 0) {
-        const last = Buffer.concat(carry).toString('utf-8');
-        if (isJson(last)) {
-          this.endOffset = pos;
-          yield last;
-        }
+      // The next read overwrites the chunk, so the partial tail must be copied.
+      if (lineStart < chunk.length) carry.push(Buffer.from(chunk.subarray(lineStart)));
+    }
+    if (carry.length > 0) {
+      const last = Buffer.concat(carry).toString('utf-8');
+      if (isJson(last)) {
+        this.endOffset = pos;
+        yield last;
       }
-    } finally {
-      await fh.close();
     }
   }
 }

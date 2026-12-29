@@ -16,7 +16,6 @@
  * cost components instead of depending solely on the static pricing table.
  */
 
-import { stat } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
@@ -34,8 +33,13 @@ import {
   JsonlLines,
   listJsonlFiles,
   loadCache,
+  logFileOnDisk,
+  parsePackable,
+  plainLogPath,
   pMap,
+  recordSize,
   saveCache,
+  statLog,
   type FileInfo,
 } from './base.ts';
 import {
@@ -391,14 +395,7 @@ async function scanPiJsonl(
   const newFiles: Record<string, FileCacheRecord<PiExtra>> = {};
   const sessionMeta: Record<string, SessionMeta> = {};
 
-  const fileStats = await pMap(files, concurrency, async (path) => {
-    try {
-      const s = await stat(path);
-      return { path, size: s.size, mtimeMs: s.mtimeMs };
-    } catch {
-      return null;
-    }
-  });
+  const fileStats = await pMap(files, concurrency, statLog);
 
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
@@ -406,22 +403,20 @@ async function scanPiJsonl(
     async (info) => {
       const state = decideFileState<PiExtra>(info, cache.files[info.path]);
 
-      if (state.kind === 'unchanged') {
-        newFiles[info.path] = state.cached;
+      const reuse = (record: FileCacheRecord<PiExtra>): void => {
+        newFiles[info.path] = record;
         cachedFiles++;
-        for (const e of state.cached.entries) allEntries.push(e);
-        addSessionMeta(
-          sessionMeta,
-          state.cached.sessionId,
-          state.cached.summary,
-          state.cached.firstPrompt,
-          state.cached.cwd,
-        );
+        for (const e of record.entries) allEntries.push(e);
+        addSessionMeta(sessionMeta, record.sessionId, record.summary, record.firstPrompt, record.cwd);
+      };
+
+      if (state.kind === 'unchanged') {
+        reuse(state.cached);
         return;
       }
 
       if (state.kind === 'appended') {
-        const parsed = await parseFile(info.path, sessionsDir, config.id, state.fromOffset, {
+        const parsed = await parseFile(info.file, sessionsDir, config.id, state.fromOffset, {
           sessionId: state.cached.sessionId,
           projectName: state.cached.projectName,
           firstPrompt: state.cached.firstPrompt,
@@ -453,11 +448,16 @@ async function scanPiJsonl(
         return;
       }
 
-      const parsed = await parseFile(info.path, sessionsDir, config.id, 0);
+      const parsed = await parsePackable(info, () => parseFile(info.file, sessionsDir, config.id, 0));
+      if (!parsed) {
+        const previous = cache.files[info.path];
+        if (previous) reuse(previous);
+        return;
+      }
       parsedLines += parsed.lines;
       const record: FileCacheRecord<PiExtra> = {
         path: info.path,
-        size: info.size,
+        size: recordSize(info, parsed),
         offset: parsed.offset,
         mtimeMs: info.mtimeMs,
         entries: parsed.entries,
@@ -511,11 +511,12 @@ async function readPiJsonlTranscript(
   const files = await transcriptFiles(sessionsDir, cachePath, sessionId, useCacheIndex);
   const streams: SessionTranscript['streams'] = [];
 
-  await pMap(files, concurrency, async (path) => {
+  await pMap(files, concurrency, async (file) => {
+    const path = plainLogPath(file);
     const entries: TranscriptEntry[] = [];
     let fileSessionId: string | undefined;
     try {
-      await readJsonlObjects(path, (json, lineNo) => {
+      await readJsonlObjects(file, (json, lineNo) => {
         const type = stringField(json, 'type');
         if (type === 'session') {
           const session = recordField(json, 'session') ?? json;
@@ -563,7 +564,8 @@ async function transcriptFiles(
     if (cachedMatches.length > 0) {
       const paths = new Set<string>();
       for (const record of cachedMatches) {
-        if (existsSync(record.path)) paths.add(record.path);
+        const file = logFileOnDisk(record.path);
+        if (file) paths.add(file);
       }
       return [...paths];
     }

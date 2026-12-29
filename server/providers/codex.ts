@@ -1,7 +1,8 @@
 /**
  * Codex CLI provider.
  *
- * Reads `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` — one JSONL per
+ * Reads `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` (also packed as
+ * `.zst` or `.gz`) — one JSONL per
  * Codex session.
  *
  * Codex JSONL anatomy (relevant subset):
@@ -22,7 +23,6 @@
  * sessions parse cleanly but contribute zero entries.
  */
 
-import { stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -39,8 +39,13 @@ import {
   JsonlLines,
   listJsonlFiles,
   loadCache,
+  logFileOnDisk,
+  parsePackable,
+  plainLogPath,
   pMap,
+  recordSize,
   saveCache,
+  statLog,
   type FileInfo,
 } from './base.ts';
 import {
@@ -326,14 +331,7 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
     if (state.sessionId && meta) sessionMeta[state.sessionId] = meta;
   };
 
-  const fileStats = await pMap(files, concurrency, async (path) => {
-    try {
-      const s = await stat(path);
-      return { path, size: s.size, mtimeMs: s.mtimeMs };
-    } catch {
-      return null;
-    }
-  });
+  const fileStats = await pMap(files, concurrency, statLog);
 
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
@@ -341,11 +339,15 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
     async (info) => {
       const state = decideFileState<CodexExtra>(info, cache.files[info.path]);
 
-      if (state.kind === 'unchanged') {
-        newFiles[info.path] = state.cached;
+      const reuse = (record: FileCacheRecord<CodexExtra>): void => {
+        newFiles[info.path] = record;
         cachedFiles++;
-        for (const e of state.cached.entries) allEntries.push(e);
-        addSessionMeta(state.cached.state);
+        for (const e of record.entries) allEntries.push(e);
+        addSessionMeta(record.state);
+      };
+
+      if (state.kind === 'unchanged') {
+        reuse(state.cached);
         return;
       }
 
@@ -353,14 +355,19 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
       // where a full re-parse of the whole file would.
       const parsed =
         state.kind === 'appended'
-          ? await parseFile(info.path, state.fromOffset, state.cached.state)
-          : await parseFile(info.path, 0);
+          ? await parseFile(info.file, state.fromOffset, state.cached.state)
+          : await parsePackable(info, () => parseFile(info.file, 0));
+      if (!parsed) {
+        const previous = cache.files[info.path];
+        if (previous) reuse(previous);
+        return;
+      }
       parsedLines += parsed.lines;
       const entries =
         state.kind === 'appended' ? [...state.cached.entries, ...parsed.entries] : parsed.entries;
       newFiles[info.path] = {
         path: info.path,
-        size: info.size,
+        size: recordSize(info, parsed),
         offset: parsed.offset,
         mtimeMs: info.mtimeMs,
         entries,
@@ -409,12 +416,13 @@ async function readCodexTranscript(
   const files = await transcriptFiles(sessionsDir, cachePath, sessionId, useCacheIndex);
   const streams: SessionTranscript['streams'] = [];
 
-  await pMap(files, concurrency, async (path) => {
+  await pMap(files, concurrency, async (file) => {
+    const path = plainLogPath(file);
     const entries: TranscriptEntry[] = [];
     let fileSessionId: string | undefined;
     let currentModel: string | undefined;
     try {
-      await readJsonlObjects(path, (json, lineNo) => {
+      await readJsonlObjects(file, (json, lineNo) => {
         const type = stringField(json, 'type');
         const payload = recordField(json, 'payload');
         if (type === 'session_meta' && payload) {
@@ -465,7 +473,8 @@ async function transcriptFiles(
     if (cachedMatches.length > 0) {
       const paths = new Set<string>();
       for (const record of cachedMatches) {
-        if (existsSync(record.path)) paths.add(record.path);
+        const file = logFileOnDisk(record.path);
+        if (file) paths.add(file);
       }
       return [...paths];
     }
