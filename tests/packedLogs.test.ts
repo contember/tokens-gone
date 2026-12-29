@@ -3,9 +3,10 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, stat, truncate, unlink, utime
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gzipSync, gunzipSync, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { flushCacheWrites, JsonlLines, listJsonlFiles } from '../server/providers/base';
+import { flushCacheWrites, JsonlLines, listJsonlFiles, parseWhole, statLog } from '../server/providers/base';
 import { claudeProvider } from '../server/providers/claude';
 import { codexProvider } from '../server/providers/codex';
+import { piProvider } from '../server/providers/pi';
 import type { Provider } from '../server/providers/types';
 
 let dir: string;
@@ -68,6 +69,18 @@ function codexMeta(): string {
   return JSON.stringify({ timestamp: '2026-05-01T09:00:00Z', type: 'session_meta', payload: { id: 'sess', cwd: '/home/user/demo' } });
 }
 
+function piSession(): string {
+  return JSON.stringify({ type: 'session', id: 'sess', timestamp: '2026-05-01T09:00:00Z' });
+}
+
+function piLine(n: number): string {
+  return JSON.stringify({
+    type: 'message',
+    timestamp: `2026-05-01T09:00:0${n}Z`,
+    message: { role: 'assistant', model: 'm', usage: { input: n, output: 10 } },
+  });
+}
+
 function codexLine(n: number): string {
   return JSON.stringify({
     timestamp: `2026-05-01T09:00:0${n}Z`,
@@ -90,6 +103,14 @@ const cases: { name: string; provider: Provider; path: string; lines: string[]; 
     path: join('2026', '05', '01', 'rollout-1.jsonl'),
     lines: [codexMeta(), codexLine(1), codexLine(2)],
     next: codexLine(3),
+  },
+  {
+    // Without a cwd and a project folder the file name becomes the project name.
+    name: 'pi',
+    provider: piProvider,
+    path: 'top-level.jsonl',
+    lines: [piSession(), piLine(1), piLine(2)],
+    next: piLine(3),
   },
 ];
 
@@ -151,6 +172,20 @@ for (const { name, provider, path, lines, next } of cases) {
         expect(await read('never-scanned')).toEqual(plain);
       });
 
+      it('never replaces a record made from more than it holds', async () => {
+        const log = await writeLog(join(data, path), lines);
+        const packed = await pack(log, suffix);
+        await writeLog(log, [...lines, next]);
+        const later = new Date('2026-05-02T10:00:00Z');
+        await utimes(log, later, later);
+        expect(inputs((await scan()).entries)).toEqual([1, 2, 3]);
+        // The log went on after it was unpacked beside its old copy, and was then deleted.
+        await unlink(log);
+        expect(inputs((await scan()).entries)).toEqual([1, 2, 3]);
+        expect((await scan()).stats.parsedLines).toBe(0);
+        expect(await Bun.file(packed).exists()).toBe(true);
+      });
+
       it('does not fail the scan and keeps its cached usage when it is corrupt', async () => {
         const warn = spyOn(console, 'warn').mockImplementation(() => undefined);
         try {
@@ -193,6 +228,41 @@ describe('packed log files', () => {
       expect(line).toBe('{"a":1}');
       break;
     }
+  });
+
+  it('reads every frame of a file packed in parts', async () => {
+    const part = (n: number) => Buffer.from(`{"n":${n}}\n`.repeat(50_000));
+    await mkdir(data);
+    for (const [suffix, compress] of [['.zst', zstdCompressSync], ['.gz', gzipSync]] as const) {
+      const packed = join(data, `parts.jsonl${suffix}`);
+      await writeFile(packed, Buffer.concat([compress(part(1)), compress(part(2))]));
+      const lines: string[] = [];
+      for await (const line of new JsonlLines(packed, 0)) lines.push(line);
+      expect([lines.length, lines.at(-1)]).toEqual([100_000, '{"n":2}']);
+    }
+  });
+
+  it('takes the same one of two packed files for the usage and the transcript', async () => {
+    const log = join(data, '-p', 'sess.jsonl');
+    const gz = await pack(await writeLog(log, [claudeLine(1)]), '.gz');
+    const zst = await pack(await writeLog(log, [claudeLine(1), claudeLine(2)]), '.zst');
+    expect(await listJsonlFiles(data)).toEqual([zst]);
+    expect(await Bun.file(gz).exists()).toBe(true);
+  });
+
+  it('reads the packed copy of a log packed since it was listed', async () => {
+    const log = await writeLog(join(data, 'moved.jsonl'), ['{"a":1}']);
+    const listed = await statLog(log);
+    const packed = await pack(log, '.gz');
+    const read = await parseWhole(listed!, (file) => Array.fromAsync(new JsonlLines(file, 0)));
+    expect(read).toEqual({ info: (await statLog(packed))!, parsed: ['{"a":1}'] });
+    await unlink(packed);
+    expect(await parseWhole(listed!, (file) => Array.fromAsync(new JsonlLines(file, 0)))).toBeUndefined();
+  });
+
+  it('stops at a read limit without yielding the cut line', async () => {
+    const log = await writeLog(join(data, 'limit.jsonl'), ['{"a":1}', JSON.stringify({ b: 'x'.repeat(5000) })]);
+    expect(await Array.fromAsync(new JsonlLines(log, 0, 1000))).toEqual(['{"a":1}']);
   });
 
   it('reports a truncated gzip file', async () => {

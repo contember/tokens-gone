@@ -35,11 +35,13 @@ import type {
 import { emptyResult } from './types.ts';
 import {
   decideFileState,
+  holdsLess,
+  ifPresent,
   JsonlLines,
   listJsonlFiles,
   loadShardedCache,
   logFileOnDisk,
-  parsePackable,
+  parseWhole,
   plainLogPath,
   pMap,
   recordSize,
@@ -193,17 +195,14 @@ async function peekCwd(path: string): Promise<string | undefined> {
   const file = logFileOnDisk(path);
   if (!file) return undefined;
   try {
-    const reader = new JsonlLines(file, 0);
-    for await (const line of reader) {
-      if (line.indexOf('"cwd"') !== -1) {
-        try {
-          const json = JSON.parse(line);
-          if (typeof json.cwd === 'string' && json.cwd) return json.cwd;
-        } catch {
-          // Malformed line — keep looking.
-        }
+    for await (const line of new JsonlLines(file, 0, PEEK_BYTES)) {
+      if (line.indexOf('"cwd"') === -1) continue;
+      try {
+        const json = JSON.parse(line);
+        if (typeof json.cwd === 'string' && json.cwd) return json.cwd;
+      } catch {
+        // Malformed line — keep looking.
       }
-      if (reader.endOffset >= PEEK_BYTES) return undefined;
     }
   } catch {
     // File may have been deleted between scans (Claude Code's cleanup
@@ -653,9 +652,9 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
     concurrency,
-    async (info) => {
-      const previous = cache.get(info.path);
-      const fileState = decideFileState<ClaudeExtra>(info, previous);
+    async (listed) => {
+      const previous = cache.get(listed.path);
+      const fileState = decideFileState<ClaudeExtra>(listed, previous);
 
       if (fileState.kind === 'unchanged') {
         cachedFiles++;
@@ -669,16 +668,17 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
       if (fileState.kind === 'appended') {
         // The new tail can complete a streaming response whose earlier chunks
         // are already cached, so we merge then dedup-by-hash again.
-        const parsed = await parseFile(info.file, placeholderName, fileState.fromOffset);
+        const parsed = await ifPresent(() => parseFile(listed.file, placeholderName, fileState.fromOffset));
+        if (!parsed) return;
         parsedLines += parsed.lines;
         const cached = fileState.cached;
         changes.push({
           kind: 'appended',
           previous,
           record: {
-            path: info.path,
-            size: info.size,
-            mtimeMs: info.mtimeMs,
+            path: listed.path,
+            size: listed.size,
+            mtimeMs: listed.mtimeMs,
             offset: parsed.offset,
             entries: dedupByHash([...cached.entries, ...parsed.entries]),
             sessionId: cached.sessionId ?? parsed.sessionId,
@@ -691,9 +691,14 @@ async function scanClaude(options: ProviderScanOptions = {}): Promise<ProviderSc
       }
 
       // Cold or invalidated — parse the whole file and dedup intra-file.
-      const parsed = await parsePackable(info, () => parseFile(info.file, placeholderName, 0));
-      // The record of an unreadable packed log stays as it is.
-      if (!parsed) return;
+      const read = await parseWhole(listed, (file) => parseFile(file, placeholderName, 0));
+      // The record of a log that cannot be read stays as it is.
+      if (!read) return;
+      const { info, parsed } = read;
+      if (previous && holdsLess(info, parsed, previous)) {
+        cache.set(dirOf(info.path), { ...previous, mtimeMs: info.mtimeMs });
+        return;
+      }
       parsedLines += parsed.lines;
       const record: ClaudeRecord = {
         path: info.path,

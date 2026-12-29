@@ -30,11 +30,13 @@ import type {
 import { emptyResult } from './types.ts';
 import {
   decideFileState,
+  holdsLess,
+  ifPresent,
   JsonlLines,
   listJsonlFiles,
   loadCache,
   logFileOnDisk,
-  parsePackable,
+  parseWhole,
   plainLogPath,
   pMap,
   recordSize,
@@ -342,7 +344,7 @@ async function parseFile(
 
     const entry: Entry = {
       t,
-      p: projectName ?? fallbackProjectName(path, sessionsDir),
+      p: projectName ?? fallbackProjectName(plainLogPath(path), sessionsDir),
       s: sessionId ?? '',
       m: model,
       i: input,
@@ -400,11 +402,12 @@ async function scanPiJsonl(
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
     concurrency,
-    async (info) => {
-      const state = decideFileState<PiExtra>(info, cache.files[info.path]);
+    async (listed) => {
+      const previous = cache.files[listed.path];
+      const state = decideFileState<PiExtra>(listed, previous);
 
       const reuse = (record: FileCacheRecord<PiExtra>): void => {
-        newFiles[info.path] = record;
+        newFiles[listed.path] = record;
         cachedFiles++;
         for (const e of record.entries) allEntries.push(e);
         addSessionMeta(sessionMeta, record.sessionId, record.summary, record.firstPrompt, record.cwd);
@@ -416,13 +419,18 @@ async function scanPiJsonl(
       }
 
       if (state.kind === 'appended') {
-        const parsed = await parseFile(info.file, sessionsDir, config.id, state.fromOffset, {
+        const primed = {
           sessionId: state.cached.sessionId,
           projectName: state.cached.projectName,
           firstPrompt: state.cached.firstPrompt,
           summary: state.cached.summary,
           cwd: state.cached.cwd,
-        });
+        };
+        const parsed = await ifPresent(() => parseFile(listed.file, sessionsDir, config.id, state.fromOffset, primed));
+        if (!parsed) {
+          reuse(state.cached);
+          return;
+        }
         parsedLines += parsed.lines;
         const merged = [...state.cached.entries, ...parsed.entries];
         const sessionIdMerged = state.cached.sessionId ?? parsed.sessionId;
@@ -431,10 +439,10 @@ async function scanPiJsonl(
         const projectNameMerged = state.cached.projectName ?? parsed.projectName;
         const cwdMerged = state.cached.cwd ?? parsed.cwd;
         const record: FileCacheRecord<PiExtra> = {
-          path: info.path,
-          size: info.size,
+          path: listed.path,
+          size: listed.size,
           offset: parsed.offset,
-          mtimeMs: info.mtimeMs,
+          mtimeMs: listed.mtimeMs,
           entries: merged,
           sessionId: sessionIdMerged,
           firstPrompt: firstPromptMerged,
@@ -442,16 +450,20 @@ async function scanPiJsonl(
           projectName: projectNameMerged,
           cwd: cwdMerged,
         };
-        newFiles[info.path] = record;
+        newFiles[listed.path] = record;
         for (const e of merged) allEntries.push(e);
         addSessionMeta(sessionMeta, sessionIdMerged, summaryMerged, firstPromptMerged, cwdMerged);
         return;
       }
 
-      const parsed = await parsePackable(info, () => parseFile(info.file, sessionsDir, config.id, 0));
-      if (!parsed) {
-        const previous = cache.files[info.path];
+      const read = await parseWhole(listed, (file) => parseFile(file, sessionsDir, config.id, 0));
+      if (!read) {
         if (previous) reuse(previous);
+        return;
+      }
+      const { info, parsed } = read;
+      if (previous && holdsLess(info, parsed, previous)) {
+        reuse({ ...previous, mtimeMs: info.mtimeMs });
         return;
       }
       parsedLines += parsed.lines;
@@ -474,7 +486,7 @@ async function scanPiJsonl(
   );
 
   if (useCache) {
-    const fileSetChanged = files.length !== Object.keys(cache.files).length;
+    const fileSetChanged = Object.keys(newFiles).length !== Object.keys(cache.files).length;
     if (parsedLines > 0 || fileSetChanged) {
       void saveCache(cachePath, { version: CACHE_VERSION, files: newFiles });
     }

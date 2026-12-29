@@ -36,11 +36,13 @@ import type {
 import { emptyResult } from './types.ts';
 import {
   decideFileState,
+  holdsLess,
+  ifPresent,
   JsonlLines,
   listJsonlFiles,
   loadCache,
   logFileOnDisk,
-  parsePackable,
+  parseWhole,
   plainLogPath,
   pMap,
   recordSize,
@@ -336,11 +338,12 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
   await pMap(
     fileStats.filter((x): x is FileInfo => x !== null),
     concurrency,
-    async (info) => {
-      const state = decideFileState<CodexExtra>(info, cache.files[info.path]);
+    async (listed) => {
+      const previous = cache.files[listed.path];
+      const state = decideFileState<CodexExtra>(listed, previous);
 
       const reuse = (record: FileCacheRecord<CodexExtra>): void => {
-        newFiles[info.path] = record;
+        newFiles[listed.path] = record;
         cachedFiles++;
         for (const e of record.entries) allEntries.push(e);
         addSessionMeta(record.state);
@@ -353,13 +356,20 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
 
       // A tail parse resumes the cached parser state, so it ends exactly
       // where a full re-parse of the whole file would.
-      const parsed =
+      const read =
         state.kind === 'appended'
-          ? await parseFile(info.file, state.fromOffset, state.cached.state)
-          : await parsePackable(info, () => parseFile(info.file, 0));
-      if (!parsed) {
-        const previous = cache.files[info.path];
+          ? await ifPresent(async () => ({
+              info: listed,
+              parsed: await parseFile(listed.file, state.fromOffset, state.cached.state),
+            }))
+          : await parseWhole(listed, (file) => parseFile(file, 0));
+      if (!read) {
         if (previous) reuse(previous);
+        return;
+      }
+      const { info, parsed } = read;
+      if (previous && holdsLess(info, parsed, previous)) {
+        reuse({ ...previous, mtimeMs: info.mtimeMs });
         return;
       }
       parsedLines += parsed.lines;
@@ -381,7 +391,7 @@ async function scanCodex(options: ProviderScanOptions = {}): Promise<ProviderSca
   if (useCache) {
     // Same skip-when-clean + background-write strategy as the Claude
     // provider — see its comment for the reasoning.
-    const fileSetChanged = files.length !== Object.keys(cache.files).length;
+    const fileSetChanged = Object.keys(newFiles).length !== Object.keys(cache.files).length;
     if (parsedLines > 0 || fileSetChanged) {
       void saveCache(cachePath, { version: CACHE_VERSION, files: newFiles });
     }

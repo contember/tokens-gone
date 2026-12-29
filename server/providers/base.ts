@@ -60,9 +60,14 @@ export function plainLogPath(file: string): string {
   return suffix === undefined ? file : file.slice(0, -suffix.length);
 }
 
+/** Every name a log can have, the one that counts first. */
+function logNames(plain: string): string[] {
+  return [plain, ...PACKED_SUFFIXES.map((suffix) => plain + suffix)];
+}
+
 /** The file that holds the log with this plain path now, packed or not. */
 export function logFileOnDisk(plainPath: string): string | undefined {
-  return [plainPath, ...PACKED_SUFFIXES.map((suffix) => plainPath + suffix)].find((file) => existsSync(file));
+  return logNames(plainPath).find((file) => existsSync(file));
 }
 
 /**
@@ -87,16 +92,17 @@ export async function listJsonlFiles(root: string): Promise<string[]> {
       return;
     }
     const subdirs: string[] = [];
-    const logs = new Map<string, string>();
+    const names = new Set(entries.filter((e) => e.isFile).map((e) => e.name));
     for (const e of entries) {
       if (e.isDirectory) {
         subdirs.push(join(dir, e.name));
         continue;
       }
       const plain = plainLogPath(e.name);
-      if (e.isFile && plain.endsWith('.jsonl') && (plain === e.name || !logs.has(plain))) logs.set(plain, e.name);
+      if (!e.isFile || !plain.endsWith('.jsonl')) continue;
+      // The same choice as in logFileOnDisk.
+      if (logNames(plain).find((name) => names.has(name)) === e.name) out.push(join(dir, e.name));
     }
-    for (const name of logs.values()) out.push(join(dir, name));
     await Promise.all(subdirs.map(walk));
   }
 
@@ -223,23 +229,62 @@ export function recordSize(info: FileInfo, parsed: { offset: number }): number {
   return info.packed ? parsed.offset : info.size;
 }
 
+const NO_ZSTD = 'reading .zst needs Node 22.15 or newer';
 const warnedPacked = new Set<string>();
 
-/**
- * Parse a log. A packed one that cannot be read (corrupt, or zstd on an older
- * Node) is reported once and gives undefined, so it does not fail the scan.
- */
-export async function parsePackable<T>(info: FileInfo, parse: () => Promise<T>): Promise<T | undefined> {
+function warnUnreadable(file: string, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  const key = message === NO_ZSTD ? message : file;
+  if (warnedPacked.has(key)) return;
+  warnedPacked.add(key);
+  console.warn(`tokens-gone: could not read packed log ${file}: ${message}`);
+}
+
+/** What `read` gives, or undefined when its file is gone. */
+export async function ifPresent<T>(read: () => Promise<T>): Promise<T | undefined> {
   try {
-    return await parse();
+    return await read();
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
+/**
+ * Parse a whole log and tell which file was read: one packed since it was
+ * listed is read from its packed copy. Undefined when the log is gone, or
+ * packed and unreadable (corrupt, or zstd on an older Node); that is reported
+ * once and does not fail the scan.
+ */
+export async function parseWhole<T>(
+  listed: FileInfo,
+  parse: (file: string) => Promise<T>,
+): Promise<{ info: FileInfo; parsed: T } | undefined> {
+  let info = listed;
+  try {
+    let parsed = await ifPresent(() => parse(info.file));
+    if (parsed === undefined) {
+      const file = logFileOnDisk(listed.path);
+      const now = file === undefined ? null : await statLog(file);
+      if (!now) return undefined;
+      info = now;
+      parsed = await ifPresent(() => parse(now.file));
+    }
+    return parsed === undefined ? undefined : { info, parsed };
   } catch (err) {
     if (!info.packed) throw err;
-    if (!warnedPacked.has(info.file)) {
-      warnedPacked.add(info.file);
-      console.warn(`tokens-gone: could not read packed log ${info.file}:`, err instanceof Error ? err.message : err);
-    }
+    warnUnreadable(info.file, err);
     return undefined;
   }
+}
+
+/**
+ * True when a packed log holds less than its record was made from: an old copy
+ * left beside a log that went on and was deleted, or a cut file. The record is
+ * then the better source.
+ */
+export function holdsLess<T>(info: FileInfo, parsed: { offset: number }, record: FileCacheRecord<T> | undefined): boolean {
+  return info.packed && record !== undefined && parsed.offset < (record.offset ?? record.size);
 }
 
 export type FileState<T> =
@@ -289,10 +334,10 @@ function isJson(text: string): boolean {
 }
 
 /** Each chunk is valid only until the next one is read. */
-async function* plainChunks(path: string, start: number): AsyncGenerator<Buffer> {
+async function* plainChunks(path: string, start: number, chunkBytes: number): AsyncGenerator<Buffer> {
   const fh = await open(path, 'r');
   try {
-    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    const buf = Buffer.allocUnsafe(chunkBytes);
     let pos = start;
     while (true) {
       const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
@@ -308,15 +353,22 @@ async function* plainChunks(path: string, start: number): AsyncGenerator<Buffer>
 async function* unpackedChunks(path: string): AsyncGenerator<Buffer> {
   const gzip = path.endsWith('.gz');
   if (!gzip && typeof zlib.createZstdDecompress !== 'function') {
-    throw new Error('reading .zst needs Node 22.15 or newer');
+    throw new Error(NO_ZSTD);
   }
-  const unpack = gzip ? zlib.createGunzip() : zlib.createZstdDecompress();
-  // An error of either stream destroys `unpack`, which makes the loop below throw it.
-  pipeline(createReadStream(path), unpack, () => undefined);
-  try {
-    for await (const chunk of unpack) yield chunk;
-  } finally {
-    unpack.destroy();
+  const { size } = await stat(path);
+  let start = 0;
+  while (start < size) {
+    const unpack = gzip ? zlib.createGunzip() : zlib.createZstdDecompress();
+    // An error of either stream destroys `unpack`, which makes the loop below throw it.
+    pipeline(createReadStream(path, { start }), unpack, () => undefined);
+    try {
+      for await (const chunk of unpack) yield chunk;
+    } finally {
+      unpack.destroy();
+    }
+    // Some Node versions end the zstd stream after the first of several frames, without an error.
+    if (gzip || !(unpack.bytesWritten > 0)) return;
+    start += unpack.bytesWritten;
   }
 }
 
@@ -335,6 +387,8 @@ export class JsonlLines implements AsyncIterable<string> {
   constructor(
     private readonly path: string,
     private readonly start: number,
+    /** Read about this many bytes at most; the line cut by the limit is not yielded. */
+    private readonly limit = Infinity,
   ) {
     this.endOffset = start;
   }
@@ -344,7 +398,8 @@ export class JsonlLines implements AsyncIterable<string> {
     // Bytes of the current line that started in an earlier chunk.
     let carry: Buffer[] = [];
     let pos = packed ? 0 : this.start;
-    for await (const chunk of packed ? unpackedChunks(this.path) : plainChunks(this.path, pos)) {
+    const chunkBytes = Math.min(READ_CHUNK_BYTES, this.limit);
+    for await (const chunk of packed ? unpackedChunks(this.path) : plainChunks(this.path, pos, chunkBytes)) {
       const chunkStart = pos;
       pos += chunk.length;
       let lineStart = 0;
@@ -363,6 +418,7 @@ export class JsonlLines implements AsyncIterable<string> {
       }
       // The next read overwrites the chunk, so the partial tail must be copied.
       if (lineStart < chunk.length) carry.push(Buffer.from(chunk.subarray(lineStart)));
+      if (pos - (packed ? 0 : this.start) >= this.limit) break;
     }
     if (carry.length > 0) {
       const last = Buffer.concat(carry).toString('utf-8');

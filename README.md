@@ -109,7 +109,8 @@ LiteLLM pricing every run. tokens-gone is the same idea but:
   Unchanged files are reused verbatim; appended files are tail-parsed from the
   end of the last complete line. A log packed in place as `.jsonl.zst` (needs
   Node 22.15+) or `.jsonl.gz` with its mtime kept counts as the same file, so it
-  is not parsed again. The Claude Code cache is split into one file
+  is not parsed again; one that holds less than its cached record never replaces
+  it. The Claude Code cache is split into one file
   per project, so a scan rewrites only the projects that changed. OpenCode
   V1 and V2 are the exception: they store sessions in SQLite, so their shared
   provider reads the DB read-only, deduplicates migrated messages, caches
